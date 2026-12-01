@@ -10,6 +10,14 @@ Currently developed backends support quantitative ultrasound (QUS) backscatter a
 
 Note that the GUI in this repository is incomplete. Specifically, the CEUS GUI only supports manual segmentation (i.e. no viewing of pre-existing segmentations, no analysis, no visualizations). Please refer to the legacy version of the QuantUS GUI for more complete frontend support. More information about each backend can be found in their respective repositories. Also, support for batch processing is exclusively supported in the backend repositories at this time.
 
+## QUS GUI: choosing the ROI and analysis settings
+
+For 2D RF data with a reference phantom (e.g. Clarius C3, L15 and L20), the QUS GUI can help choose where to analyse and with what settings:
+
+- **ROI selection.** Besides drawing or loading an ROI by hand, *Guided ROI* runs a quick power check on the sample and reference phantom and shows where both have enough signal, so the ROI can be drawn there (with optional passing criteria and excluded zones). *Automatic ROI* finds the largest ROI that passes these checks. For cines, the frames to analyse can be selected first.
+- **ROI files.** A saved ROI is a `.pkl` file plus a `.mat` file with the ROI in RF sample / A-line indices and its mask on the RF frame (one mask per frame for cines), so the same ROI can be used in other software.
+- **Analysis settings.** Probe presets (C3, L15, L20) can be used as they are or edited. *Measured from the Data* sets the window size from the reference phantom's speckle correlation lengths and the analysis band from the power spectra inside the ROI; the analysis then reuses those spectra.
+
 ## Installation
 
 To clone this repository, run

@@ -7,17 +7,23 @@ import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QFormLayout, QFrame, QComboBox, QDoubleSpinBox, QCheckBox, QPushButton,
+    QScrollArea,
 )
 
-from engines.qus.quantus.seg_loading.correlation_length import PROBE_PRESETS, correlation_lengths_from_image, positions_from_image
+from engines.qus.quantus.seg_loading.correlation_length import (
+    PROBE_PRESETS, correlation_lengths_from_image, positions_from_image,
+)
 from engines.qus.quantus.seg_loading.correlation_length.correlation import _central_region, _mround
-from src.qus.window_roi.windows import WINDOW_MAX_DEPTH_MM, window_depth_range, window_over_depths
+from src.qus.seg_loading.guided_roi.windows import WINDOW_MAX_DEPTH_MM, window_depth_range, window_over_depths
+CM = 0.1   # plots / depths in cm (window sizes stay in mm), as the ROI screens
+
 from .common import (
+    CollapsibleSection,
     AXIAL, BG, LATERAL, MUTED, REGION, SIDEBAR_WIDTH, TEXT, Worker, bmode_db, error_label, first_frame, heading, hint,
-    results_box, separator, stop_worker, style_axes, style_legend,
+    results_box, stop_worker, style_axes, style_legend,
 )
 
 CUSTOM = "Custom"
@@ -61,8 +67,10 @@ class CorrelationPage(QWidget):
         side.addWidget(hint(f"Reference phantom: {self._image.phantom_name}\n"
                             "Speckle correlation lengths vs. depth give the QUS window size "
                             "(factor x mean length, the largest over the depth range)."))
-        side.addWidget(separator())
 
+        # MEASUREMENT (open): where and how the correlation lengths are measured on the reference
+        meas = CollapsibleSection("Measurement", "Where and how the correlation lengths are measured")
+        side.addWidget(meas)
         form = QFormLayout()
         self._preset = QComboBox()
         self._preset.addItems([CUSTOM] + list(PROBE_PRESETS))
@@ -78,8 +86,9 @@ class CorrelationPage(QWidget):
             return s
 
         max_depth = float(np.nanmax(self._axial))
-        self._top = spin(0, max_depth, 0.5, 1, " mm")
-        self._bottom = spin(0, max_depth, 0.5, 1, " mm")
+        # depths in cm, window sizes in mm (as the ROI screens); settings() turns the depths back into mm
+        self._top = spin(0, max_depth * CM, 0.1, 2, " cm")
+        self._bottom = spin(0, max_depth * CM, 0.1, 2, " cm")
         self._win_len = spin(0.1, 100, 0.5, 2, " mm")
         self._win_wid = spin(0.1, 200, 0.5, 2, " mm")
         self._threshold = spin(0.05, 0.95, 0.05, 2)
@@ -99,22 +108,33 @@ class CorrelationPage(QWidget):
         form.addRow("Correlation threshold:", self._threshold)
         form.addRow(self._central)
         form.addRow("Central part:", self._fraction)
-        form.addRow("Axial window factor:", self._ax_factor)
-        form.addRow("Lateral window factor:", self._lat_factor)
-        side.addLayout(form)
+        meas.body.addLayout(form)
+        self._meas_form = form                          # rows added by the dialog (add_measurement_row)
 
-        self._compute_button = QPushButton("Recompute")
-        side.addWidget(self._compute_button)
+        # WINDOW SIZE (open): factor x correlation length, Recompute, the result
+        size = CollapsibleSection("Window size", "Window size = factor x correlation length")
+        side.addWidget(size)
+        sform = QFormLayout()
+        sform.addRow("Axial window factor:", self._ax_factor)
+        sform.addRow("Lateral window factor:", self._lat_factor)
+        size.body.addLayout(sform)
+        # no Recompute button: any change recomputes once the editing pauses (_recompute_timer)
         self._results = results_box()
-        side.addWidget(self._results)
+        size.body.addWidget(self._results)
         self._error = error_label()
         side.addWidget(self._error)
         side.addStretch()
-        self._next_button = QPushButton("Next: first pass && ROI  ›")
+        self._next_button = QPushButton("Next: power check && ROI  ›")
         self._back_button = QPushButton("‹  Back: segmentation type")
         for b in (self._next_button, self._back_button):
             side.addWidget(b)
-        root.addWidget(side_frame)
+        scroll = QScrollArea()                         # scrolls if the window is too short for the panel
+        scroll.setWidget(side_frame)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(SIDEBAR_WIDTH + 20)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        root.addWidget(scroll)
 
         self._fig = Figure(facecolor=BG)
         self._canvas = FigureCanvas(self._fig)
@@ -123,7 +143,14 @@ class CorrelationPage(QWidget):
 
         self._preset.currentTextChanged.connect(self._on_preset)
         self._central.toggled.connect(self._fraction.setEnabled)
-        self._compute_button.clicked.connect(self._compute)
+        self._recompute_timer = QTimer(self)           # a setting changed: recompute once the editing pauses
+        self._recompute_timer.setSingleShot(True)
+        self._recompute_timer.setInterval(500)
+        self._recompute_timer.timeout.connect(self._compute)
+        for sb in (self._top, self._bottom, self._win_len, self._win_wid, self._threshold, self._fraction,
+                   self._ax_factor, self._lat_factor):
+            sb.valueChanged.connect(lambda _v: self._recompute_timer.start())
+        self._central.toggled.connect(lambda _on: self._recompute_timer.start())
         self._next_button.clicked.connect(lambda: self._result is not None and self.next_requested.emit(self._result))
         self._back_button.clicked.connect(self.back_requested.emit)
 
@@ -157,10 +184,15 @@ class CorrelationPage(QWidget):
         self._central.setChecked(frac is not None)
         if frac is not None:
             self._fraction.setValue(100 * frac)
+        self._recompute_timer.stop()                   # one run for the whole preset, now
         self._compute()
 
+    def add_measurement_row(self, label: str, widget: QWidget) -> None:
+        """A row at the end of the Measurement section (used by the Adjust dialog)."""
+        self._meas_form.addRow(label, widget)
+
     def set_dialog_mode(self) -> None:
-        """Shown inside the Adjust dialog of the Power Guided ROI screen, which has its own Done button."""
+        """Shown inside the Adjust dialog of the Guided ROI screen, which has its own Done button."""
         self._back_button.hide()
         self._next_button.hide()
 
@@ -170,7 +202,8 @@ class CorrelationPage(QWidget):
 
     def settings(self) -> dict:
         return dict(window_length_mm=self._win_len.value(), window_width_mm=self._win_wid.value(),
-                    depth_range_mm=(self._top.value(), self._bottom.value()), threshold=self._threshold.value(),
+                    depth_range_mm=(self._top.value() / CM, self._bottom.value() / CM),
+                    threshold=self._threshold.value(),
                     lateral_fraction=self._fraction.value() / 100 if self._central.isChecked() else None,
                     ax_window_factor=self._ax_factor.value(), lat_window_factor=self._lat_factor.value())
 
@@ -183,7 +216,6 @@ class CorrelationPage(QWidget):
         kw = self.settings()
         self._error.hide()
         self._next_button.setEnabled(False)
-        self._compute_button.setEnabled(False)
         self._results.setText("Computing correlation lengths...")
         self._worker = Worker(lambda: correlation_lengths_from_image(self._image, source="phantom", **kw), self)
         self._worker.done.connect(self._on_done)
@@ -191,7 +223,6 @@ class CorrelationPage(QWidget):
         self._worker.start()
 
     def _on_done(self, result) -> None:
-        self._compute_button.setEnabled(True)
         if self._pending:
             self._compute()
             return
@@ -241,24 +272,24 @@ class CorrelationPage(QWidget):
         lim = w.get("limited_to_mm")
         cap = WINDOW_MAX_DEPTH_MM.get(self.preset_name())
         if lim and self._window_depths is not None:
-            over = f"over the depths with usable first-pass signal, {max(lim[0], 0):.1f}-{lim[1]:.1f} mm"
+            over = (f"over the depths with usable signal in the power check, "
+                    f"{max(lim[0], 0) * CM:.1f}-{lim[1] * CM:.1f} cm")
         elif lim:
-            over = f"over the measured depths down to {lim[1]:.1f} mm (first pass not run yet)"
+            over = f"over the measured depths down to {lim[1] * CM:.1f} cm (power check not run yet)"
         else:
-            over = "over all measured depths (first pass not run yet)"
+            over = "over all measured depths (power check not run yet)"
         if cap is not None:
-            over += f"; {self.preset_name()} limit {cap:g} mm"
+            over += f"; {self.preset_name()} limit {cap * CM:g} cm"
         self._results.setText(
-            f"<b>Suggested Window Size for First Pass</b> ({over}):<br>"
+            f"<b>Suggested Window Size</b> ({over}):<br>"
             f"<b>Axial window</b>: {w['ax_window_mm']:.1f} mm ({w['ax_window_samples']:.0f} samples, "
-            f"max at {w['ax_mm_at_depth_mm']:.1f} mm)<br>"
-            f"<b>Lateral window</b>: {w['lat_window_mm']:.1f} mm (max at {w['lat_mm_at_depth_mm']:.1f} mm); "
-            f"{w['lat_window_lines']:.0f} A-lines (max at {w['lat_at_depth_mm']:.1f} mm)<br>"
+            f"max at {w['ax_mm_at_depth_mm'] * CM:.2f} cm)<br>"
+            f"<b>Lateral window</b>: {w['lat_window_mm']:.1f} mm (max at {w['lat_mm_at_depth_mm'] * CM:.2f} cm); "
+            f"{w['lat_window_lines']:.0f} A-lines (max at {w['lat_at_depth_mm'] * CM:.2f} cm)<br>"
             f"<span style='color:{MUTED}'>{self._result._describe_data()}, measured "
-            f"{w['depth_range_mm'][0]:.1f}-{w['depth_range_mm'][1]:.1f} mm</span>")
+            f"{w['depth_range_mm'][0] * CM:.1f}-{w['depth_range_mm'][1] * CM:.1f} cm</span>")
 
     def _on_failed(self, error) -> None:
-        self._compute_button.setEnabled(True)
         if self._pending:
             self._compute()
             return
@@ -296,17 +327,18 @@ class CorrelationPage(QWidget):
                               top=0.82, bottom=0.12)
         ax0 = fig.add_subplot(gs[0])
         axs = [fig.add_subplot(gs[i], sharey=ax0) for i in (1, 2, 3)]
-        d = r.depths_mm
+        d = r.depths_mm * CM                           # plots: positions / depths in cm
 
-        ax0.pcolormesh(self._lateral, self._axial, self._bmode, cmap="gray", vmin=-60, vmax=0, shading="nearest",
-                       rasterized=True)
+        ax0.pcolormesh(self._lateral * CM, self._axial * CM, self._bmode, cmap="gray", vmin=-60, vmax=0,
+                       shading="nearest", rasterized=True)
         x, z = self._region_outline(r)
-        ax0.plot(np.r_[x, x[0]], np.r_[z, z[0]], color=REGION, linestyle="--", linewidth=1.5,
+        ax0.plot(np.r_[x, x[0]] * CM, np.r_[z, z[0]] * CM, color=REGION, linestyle="--", linewidth=1.5,
                  label="Measured region (window edges)")
-        self._region_half_width = float(np.nanmax(np.abs(x)))
+        self._region_half_width = float(np.nanmax(np.abs(x)))      # mm (_fit_bmode_width)
         self._gs, self._ax0 = gs, ax0
         self._fit_bmode_width()
-        style_axes(ax0, "Reference Phantom", "Lateral (mm)", "Depth (mm)")
+        style_axes(ax0, "Reference Phantom", "Lateral (cm)", "Depth (cm)")
+        ax0.set_facecolor("black")
         style_legend(ax0.legend(loc="lower center", fontsize=8))
 
         for ax, mean, sd, color, name, unit_line in (
@@ -327,7 +359,7 @@ class CorrelationPage(QWidget):
             top_img, bottom_img = min(float(np.nanmin(self._axial)), 0.0), float(np.nanmax(self._axial))
             for y0, y1 in ((top_img, max(lim[0], top_img)), (lim[1], bottom_img)):
                 if y1 > y0:
-                    ax.axhspan(y0, y1, color=MUTED, alpha=0.18, linewidth=0)
+                    ax.axhspan(y0 * CM, y1 * CM, color=MUTED, alpha=0.18, linewidth=0)
             ax.plot([], [], color=MUTED, alpha=0.5, linewidth=6, label="Not used for window")
         ax.step(r.recommended_lat_window_mm, d, where="mid", color=LATERAL, linewidth=2,
                 label=f"Lateral ({r.lat_window_factor:g}x)")
@@ -343,9 +375,10 @@ class CorrelationPage(QWidget):
         ax.tick_params(labelleft=False)
         ax.set_xlim(left=0)
 
-        ax0.set_ylim(float(np.nanmax(self._axial)), float(min(np.nanmin(self._axial), 0)))
+        ax0.set_ylim(float(np.nanmax(self._axial)) * CM, float(min(np.nanmin(self._axial), 0)) * CM)
         fig.suptitle(f"Speckle Correlation Lengths\n"
-                     f"Threshold {r.threshold:g}, measurement window {r.window_length_mm:g} x {r.window_width_mm:g} mm\n"
+                     f"Threshold {r.threshold:g}, "
+                     f"measurement window {r.window_length_mm:g} x {r.window_width_mm:g} mm\n"
                      f"{r._describe_data()}", color=TEXT, fontsize=11)
         self._canvas.draw_idle()
 
@@ -373,8 +406,8 @@ class CorrelationPage(QWidget):
             spec = ax.get_subplotspec()
             if spec is not None:
                 ax.set_position(spec.get_position(self._fig))
-        self._ax0.set_xlim(x0, x1)
-        self._ax0.set_aspect("auto")   # equal mm by construction (up to the cap)
+        self._ax0.set_xlim(x0 * CM, x1 * CM)          # (computed in mm; plotted in cm)
+        self._ax0.set_aspect("auto")   # equal scaling by construction (up to the cap)
         if _event is not None:
             self._canvas.draw_idle()
 

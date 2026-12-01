@@ -30,7 +30,8 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
     """
     
     # Signals for communicating with controller
-    files_selected = pyqtSignal(dict)  # {'image_path': str, 'phantom_path': str | list[str], 'scan_loader_kwargs': dict}
+    # {'image_path': str, 'phantom_path': str | list[str], 'scan_loader_kwargs': dict}
+    files_selected = pyqtSignal(dict)
     back_requested = pyqtSignal()
     close_requested = pyqtSignal()
 
@@ -81,7 +82,8 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         # Update labels to reflect selected scan type
         self._ui.select_data_label.setText(f"Select {self._scan_type_name} Files")
         self._ui.image_path_label.setText(f"Input Path to Image file\n ({', '.join(self._file_extensions)})")
-        self._ui.phantom_path_label.setText(f"Input Path(s) to Phantom file(s) or folder\n ({', '.join(self._file_extensions)}; "
+        self._ui.phantom_path_label.setText(f"Input Path(s) to Phantom file(s) or folder\n "
+                                            f"({', '.join(self._file_extensions)}; "
                                             "several files or a folder of captures are averaged)")
         self._ui.phantom_path_input.setToolTip("One or more reference phantom files or folders, separated by ';'. "
                                                "A folder is searched (including subfolders) for every capture. "

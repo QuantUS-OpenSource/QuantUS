@@ -8,7 +8,7 @@ from src.qus.mvc.base_controller import BaseController
 from ..application_model import ApplicationModel
 from .seg_loading_view_coordinator import SegLoadingViewCoordinator
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg
-from src.qus.window_roi import POWER_GUIDED_ROI
+from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI
 
 
 class SegmentationLoadingController(BaseController):
@@ -63,10 +63,7 @@ class SegmentationLoadingController(BaseController):
             action_data: Data associated with the action
         """
         if action_name == 'seg_type_selected':
-            # {'seg_type': display name, 'spectrum_check': bool}; the spectrum check flag is
-            # used by the application controller after segmentation
-            seg_type = action_data['seg_type'] if isinstance(action_data, dict) else action_data
-            self._handle_seg_type_selection(seg_type)
+            self._handle_seg_type_selection(action_data)
         elif action_name == 'frame_selected':
             self._view.show_roi_drawing(action_data)
         elif action_name == 'load_segmentation':
@@ -85,23 +82,25 @@ class SegmentationLoadingController(BaseController):
         """
         success = self.model.set_seg_type(seg_type_name)
         if success:
-            if seg_type_name == POWER_GUIDED_ROI:
+            if seg_type_name == GUIDED_ROI:
                 # correlation-length windows -> first-pass power check -> ROI with band check
-                self._view.show_power_guided_roi()
+                self._view.show_guided_roi()
+            elif seg_type_name == AUTOMATIC_ROI:
+                # the same screen; it places the best ROI itself (you can adjust it)
+                self._view.show_guided_roi(auto=True)
             elif seg_type_name == "Manual Segmentation":
                 # Show ROI drawing interface for manual segmentation
                 image_data = self.model.image_data
                 if image_data.spatial_dims == 2:
-                    if image_data.rf_data.ndim == 2:
-                        self._view.show_roi_drawing()
-                    elif image_data.rf_data.ndim == 3:
-                        self._view.show_frame_selection()
-                    else:
-                        raise ValueError("Unsupported RF data dimensions for manual segmentation")
+                    # one screen for stills and cines: B-mode with a frame bar, ROI per frame or on all
+                    self._view.show_manual_roi()
                 elif image_data.spatial_dims == 3:
                     self._view.show_voi_drawing()
                 else:
                     raise ValueError("Unsupported spatial dimensions for manual segmentation")
+            elif seg_type_name == "Pkl roi" and self.model.image_data.spatial_dims == 2:
+                # the manual ROI screen: open the file there, check it frame by frame, change it if needed
+                self._view.show_manual_roi(load=True)
             else:
                 # Update view with file extensions for this segmentation type
                 file_extensions = self.model.get_seg_file_extensions()
@@ -116,6 +115,9 @@ class SegmentationLoadingController(BaseController):
         """
         seg_path = load_data.get('seg_path', '')
         seg_loader_kwargs = load_data.get('seg_loader_kwargs', {})
+        if load_data.get('roi_band') is not None:
+            # the band measured on the ROI screen goes to the config step
+            self.model.set_roi_band(load_data['roi_band'], load_data.get('sampling_frequency'))
 
         self.model.load_segmentation(seg_path, seg_loader_kwargs)
 

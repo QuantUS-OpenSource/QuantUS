@@ -71,7 +71,7 @@ def window_over_depths(result, depth_range: Optional[Tuple[float, float]]) -> di
 
 
 def first_pass_band_for_roi(image_data, roi, correlation_kwargs: dict, report=None) -> Tuple[float, float]:
-    """(fLow, fHigh) MHz first-pass band of an ROI that was not drawn in Power Guided ROI Selection
+    """(fLow, fHigh) MHz first-pass band of an ROI that was not drawn in Guided ROI
     (hand-drawn / loaded): the same steps, done automatically --
       correlation lengths of the reference inside the ROI (its A-lines and depths) -> window,
       first pass on reference + sample with that window, band check over the ROI.
@@ -85,7 +85,7 @@ def first_pass_band_for_roi(image_data, roi, correlation_kwargs: dict, report=No
         if report is not None:
             report(frac, msg)
 
-    say(0.0, "First-pass band for this ROI: correlation lengths inside the ROI")
+    say(0.0, "Power check band for this ROI: correlation lengths inside the ROI")
     corr = correlation_lengths_from_image(image_data, source="phantom", line_range=tuple(roi.lines),
                                           depth_range_mm=tuple(roi.depth_range_mm), **correlation_kwargs)
     w = corr.recommended_window()
@@ -93,9 +93,9 @@ def first_pass_band_for_roi(image_data, roi, correlation_kwargs: dict, report=No
     if not (np.isfinite(ax_mm) and np.isfinite(lat_mm)):
         raise ValueError("No correlation-length window inside the ROI (the correlation never dropped below "
                          "the threshold); try a lower threshold or a larger ROI.")
-    say(0.5, f"First-pass band for this ROI: first pass with a {ax_mm:.1f} x {lat_mm:.1f} mm window")
+    say(0.5, f"Power check band for this ROI: power check with a {ax_mm:.1f} x {lat_mm:.1f} mm window")
     fs = getattr(image_data, "sampling_frequency", None)
-    kw = dict(window_length_mm=ax_mm, block_width_mm=lat_mm, ax_step_mm=round(0.2 * ax_mm, 2),
+    kw = dict(window_length_mm=ax_mm, block_width_mm=lat_mm, ax_step_mm=round(0.25 * ax_mm, 2),
               sampling_frequency_mhz=float(fs) / 1e6 if fs else None)
     ref = calc_first_pass_from_image(image_data, "phantom", **kw)
     smp = calc_first_pass_from_image(image_data, "scan", block_lines=ref.block_lines, **kw)
@@ -103,8 +103,24 @@ def first_pass_band_for_roi(image_data, roi, correlation_kwargs: dict, report=No
     from engines.qus.quantus.seg_loading.correlation_length.roi import valid_band
     b = roi.band
     if b is None or not valid_band((b.f_low_roi, b.f_high_roi)):
-        raise ValueError("No first-pass band shared by sample and reference inside this ROI "
+        raise ValueError("No power check band shared by sample and reference inside this ROI "
                          f"({roi.band_error or 'no usable shared band'}). Go back and redraw the ROI where "
-                         "the first pass shows signal in both (the magenta region), e.g. below the "
+                         "the power check shows signal in both (the magenta region), e.g. below the "
                          "transducer ring-down near the top of the image.")
     return float(b.f_low_roi), float(b.f_high_roi)
+
+
+def seg_bounding_roi(seg_data, frame_shape: Tuple[int, int]) -> Optional[Tuple[int, int, int, int]]:
+    """Bounding box (r0, r1, c0, c1; half-open) of a 2D segmentation mask on the RF grid, or None
+    when there is no usable 2D mask matching the RF frame."""
+    mask = getattr(seg_data, "seg_mask", None)
+    if mask is None:
+        return None
+    mask = np.asarray(mask)
+    if mask.ndim != 2 or mask.shape != tuple(frame_shape[:2]):
+        return None
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    if rows.size < 2 or cols.size < 1:
+        return None
+    return int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1

@@ -20,6 +20,7 @@ from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.seg_loading.ui.roi_drawing_ui import Ui_constructRoi
 from engines.qus.quantus.data_objs import UltrasoundRfImage
 from engines.qus.quantus.image_loading.utc_loaders.transforms import scanConvert
+from engines.qus.quantus.seg_loading.seg_loaders.pkl_roi import rf_roi_keys, rf_spline_from_sc, save_roi_mat
 
 
 class RoiDrawingWidget(QWidget, BaseViewMixin):
@@ -672,10 +673,14 @@ class RoiDrawingWidget(QWidget, BaseViewMixin):
             "Scan Name": self._image_data.scan_name,
             "Phantom Name": self._image_data.phantom_name,
             "Frame": self._frame,
+            # the ROI in RF indices (outline + mask), fixed at save time so it does not move if the scan
+            # conversion changes; pkl_roi uses these ahead of Spline X / Y
+            **rf_roi_keys(self._image_data, *rf_spline_from_sc(self._image_data, x_spline, y_spline)),
         }
 
         with open(dest_path, 'wb') as f:
             pickle.dump(dict_to_save, f)
+        save_roi_mat(dest_path, dict_to_save)   # <name>.mat for MATLAB (ROI struct, 1-based indices)
 
         self.seg_file_selected.emit({
             'seg_path': str(dest_path),

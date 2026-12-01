@@ -8,27 +8,31 @@ from PyQt6.QtCore import pyqtSignal
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.seg_loading.ui.seg_type_selection_ui import Ui_constructRoi
-from src.qus.widgets.option_cards import SegTypeCardGrid, SpectrumCheckToggleRow
-from src.qus.spectrum_check.spectrum_check_controller import spectrum_check_supported
-from src.qus.window_roi import POWER_GUIDED_ROI
+from src.qus.seg_loading.views.option_cards import OptionCardGrid
+from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI
 from engines.qus.quantus.data_objs import UltrasoundRfImage
 
 # Cards shown on this screen. "seg_type" is the display name the model's set_seg_type() expects
 # (backend loaders pkl_roi / nifti_voi are shown as "Pkl roi" / "Nifti voi").
 SEG_TYPE_CARDS = [
-    {"key": "power", "seg_type": POWER_GUIDED_ROI, "title": "Guided ROI",
-     "description": "Draw with guides: usable power signal, speckle-based window sizes, and possible "
-                    "vessels and bright reflectors",
+    {"key": "power", "seg_type": GUIDED_ROI, "title": "Guided ROI",
+     "description": "Draw the ROI yourself with live guides: usable signal, possible vessels, ROI size and "
+                    "the ROI's frequency band; for a cine, every frame is checked and you choose which to analyse",
      "badge": "guided"},
+    {"key": "auto", "seg_type": AUTOMATIC_ROI, "title": "Automatic ROI",
+     "description": "Finds the largest (or a fixed-size) ROI that passes the Guided ROI checks on every frame, "
+                    "clear of bright structures and optionally around a point you click; review the frames to "
+                    "pick the best or give them a common size",
+     "badge": "auto"},
     {"key": "manual", "seg_type": "Manual Segmentation", "title": "Manual Segmentation",
-     "description": "Draw an ROI or VOI directly on the B-mode image", "badge": "draw"},
+     "description": "Draw a fan, points or freehand ROI on the B-mode, with the ROI's spectra and band beside it "
+                    "(a VOI on 3D scans)", "badge": "draw"},
     {"key": "load_roi", "seg_type": "Pkl roi", "title": "Load ROI",
-     "description": "Import a saved 2D region of interest from a file", "badge": "2D · file"},
+     "description": "Open a saved 2D region of interest (.pkl), check its spectra and band frame by frame",
+     "badge": "2D · file"},
     {"key": "load_voi", "seg_type": "Nifti voi", "title": "Load VOI",
-     "description": "Import a saved 3D volume of interest from a file", "badge": "3D · file"},
+     "description": "Open a saved 3D volume of interest (NIfTI)", "badge": "3D · file"},
 ]
-# Guided ROI has its own band check, so the spectrum check toggle is hidden for it
-NO_SPECTRUM_TOGGLE = {"power"}
 
 ACCEPT_STYLE = """
 QPushButton {
@@ -54,7 +58,7 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
     """
     
     # Signals for communicating with controller
-    seg_type_selected = pyqtSignal(str, bool)  # seg_type_name, include_spectrum_check
+    seg_type_selected = pyqtSignal(str)  # seg_type_name
     close_requested = pyqtSignal()
     back_requested = pyqtSignal()
     
@@ -63,9 +67,7 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
         self.__init_base_view__(parent)
         self._ui = Ui_constructRoi()
         self._image_data = image_data
-        self._cards: Optional[SegTypeCardGrid] = None
-        self._spectrum_toggle: Optional[SpectrumCheckToggleRow] = None
-        self._spectrum_check_available = False
+        self._cards: Optional[OptionCardGrid] = None
         
     def setup_ui(self) -> None:
         """Setup the user interface."""
@@ -91,9 +93,8 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
         self._build_cards()
 
     def _build_cards(self) -> None:
-        """Swap the generated dropdown for the option-card grid + spectrum check toggle row."""
-        self._cards = SegTypeCardGrid(SEG_TYPE_CARDS)
-        self._spectrum_toggle = SpectrumCheckToggleRow()
+        """Swap the generated dropdown for the option-card grid."""
+        self._cards = OptionCardGrid(SEG_TYPE_CARDS)
         container = QWidget()
         container.setObjectName("cardContainer")
         container.setStyleSheet("QWidget#cardContainer { background: transparent; }")  # not inherited by children
@@ -101,7 +102,6 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(16)
         column.addWidget(self._cards)
-        column.addWidget(self._spectrum_toggle)
 
         layout = self._ui.select_type_layout
         layout.replaceWidget(self._ui.seg_type_dropdown, container)
@@ -114,7 +114,6 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
 
         self._ui.accept_type_button.setStyleSheet(ACCEPT_STYLE)
         self._ui.accept_type_button.setEnabled(False)
-        self._spectrum_check_available = spectrum_check_supported(self._image_data)
         self._update_card_availability([])
         
     def connect_signals(self) -> None:
@@ -158,20 +157,14 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
         key = self._cards.selected() if self._cards else None
         return next((c["seg_type"] for c in SEG_TYPE_CARDS if c["key"] == key), "")
 
-    def include_spectrum_check(self) -> bool:
-        """Whether the user asked for the spectrum check after segmentation."""
-        return self._spectrum_toggle is not None and self._spectrum_toggle.is_checked()
-
     def _on_card_selected(self, key: str) -> None:
         self._ui.accept_type_button.setEnabled(bool(key))
-        show_toggle = bool(key) and key not in NO_SPECTRUM_TOGGLE and self._spectrum_check_available
-        self._spectrum_toggle.set_shown(show_toggle)
 
     def _on_type_accepted(self) -> None:
         """Handle segmentation type selection acceptance."""
         selected_type = self.get_selected_seg_type()
         if selected_type:
-            self.seg_type_selected.emit(selected_type, self.include_spectrum_check())
+            self.seg_type_selected.emit(selected_type)
         else:
             print("Seg Type Selection Error: Please select a segmentation type")
 

@@ -1,18 +1,14 @@
 """
-Option cards and toggle switch shared by the segmentation type and config type screens.
+Option cards shared by the segmentation type and config type screens.
 
 A 2x2 grid of clickable cards (title, description, badge, optional extra widget such as a
-dropdown) with single selection, plus an animated toggle switch and the "Include spectrum check
-after segmentation" row that slides/fades in.
+dropdown) with single selection.
 """
 
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import (QEasingCurve, QParallelAnimationGroup, QPropertyAnimation, QRectF,
-                          QSize, Qt, pyqtProperty, pyqtSignal)
-from PyQt6.QtGui import QColor, QPainter
-from PyQt6.QtWidgets import (QAbstractButton, QFrame, QGraphicsOpacityEffect, QGridLayout,
-                             QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget)
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 CARD_BG = "#353535"
 CARD_BORDER = "#4a4a4a"
@@ -107,9 +103,6 @@ class OptionCard(QFrame):
         layout.addWidget(self._note)
         layout.addLayout(badge_row)
 
-    def set_description(self, text: str) -> None:
-        self._description.setText(text)
-
     def set_note(self, text: str) -> None:
         """Small highlighted note under the description (hidden when empty)."""
         self._note.setText(text)
@@ -188,127 +181,3 @@ class OptionCardGrid(QWidget):
         self._cards[key].set_available(available, reason)
         if not available and self._selected == key:
             self.select(None)
-
-
-class ToggleSwitch(QAbstractButton):
-    """Small animated on/off switch."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setCheckable(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(46, 24)
-        self._offset = 0.0
-        self._anim = QPropertyAnimation(self, b"offset", self)
-        self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.toggled.connect(self._animate)
-
-    def get_offset(self) -> float:
-        return self._offset
-
-    def set_offset(self, value: float) -> None:
-        self._offset = value
-        self.update()
-
-    offset = pyqtProperty(float, fget=get_offset, fset=set_offset)
-
-    def setChecked(self, checked: bool) -> None:  # noqa: N802 (Qt API)
-        super().setChecked(checked)
-        self._anim.stop()
-        self.set_offset(1.0 if checked else 0.0)
-
-    def _animate(self, checked: bool) -> None:
-        self._anim.stop()
-        self._anim.setStartValue(self._offset)
-        self._anim.setEndValue(1.0 if checked else 0.0)
-        self._anim.start()
-
-    def sizeHint(self) -> QSize:
-        return QSize(46, 24)
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        off, on = QColor(85, 85, 85), QColor(CARD_SELECTED_BORDER)
-        t = self._offset
-        track = QColor(int(off.red() + (on.red() - off.red()) * t),
-                       int(off.green() + (on.green() - off.green()) * t),
-                       int(off.blue() + (on.blue() - off.blue()) * t))
-        p.setBrush(track)
-        r = QRectF(self.rect())
-        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        d = r.height() - 6
-        p.setBrush(QColor("white"))
-        p.drawEllipse(QRectF(3 + t * (r.width() - d - 6), 3, d, d))
-
-
-class SpectrumCheckToggleRow(QWidget):
-    """'Include spectrum check after segmentation' row that slides/fades in and out."""
-
-    TEXT = "Include spectrum check after segmentation"
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        frame = QFrame(self)
-        frame.setObjectName("toggleRow")
-        frame.setStyleSheet(f"""
-            QFrame#toggleRow {{ background: {CARD_BG}; border: 1px solid {CARD_BORDER}; border-radius: 10px; }}
-            QLabel {{ color: white; font-size: 15px; background: transparent; border: 0px; }}
-        """)
-        label = QLabel(self.TEXT)
-        self.switch = ToggleSwitch()
-        label.mousePressEvent = lambda _e: self.switch.toggle()  # clicking the text flips it too
-        row = QHBoxLayout(frame)
-        row.setContentsMargins(18, 10, 18, 10)
-        row.addWidget(label)
-        row.addStretch(1)
-        row.addWidget(self.switch)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(frame)
-
-        self._full_height = frame.sizeHint().height()
-        # fixed height = sizeHint clamped by maximumHeight, which the slide animation drives
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self._opacity = QGraphicsOpacityEffect(self)
-        self._opacity.setOpacity(0.0)
-        self.setGraphicsEffect(self._opacity)
-        self.setMaximumHeight(0)
-        self._shown = False
-
-        self._height_anim = QPropertyAnimation(self, b"maximumHeight", self)
-        self._fade_anim = QPropertyAnimation(self._opacity, b"opacity", self)
-        for anim in (self._height_anim, self._fade_anim):
-            anim.setDuration(220)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._group = QParallelAnimationGroup(self)
-        self._group.addAnimation(self._height_anim)
-        self._group.addAnimation(self._fade_anim)
-
-    def is_checked(self) -> bool:
-        return self._shown and self.switch.isChecked()
-
-    def set_shown(self, shown: bool, animate: bool = True) -> None:
-        if shown == self._shown:
-            return
-        self._shown = shown
-        if shown:
-            self.switch.setChecked(False)  # defaults to off each time it appears
-        self._group.stop()
-        end_h, end_o = (self._full_height, 1.0) if shown else (0, 0.0)
-        if not animate:
-            self.setMaximumHeight(end_h)
-            self._opacity.setOpacity(end_o)
-            return
-        self._height_anim.setStartValue(self.maximumHeight())
-        self._height_anim.setEndValue(end_h)
-        self._fade_anim.setStartValue(self._opacity.opacity())
-        self._fade_anim.setEndValue(end_o)
-        self._group.start()
-
-
-# names used by the segmentation type screen
-SegTypeCard = OptionCard
-SegTypeCardGrid = OptionCardGrid

@@ -7,7 +7,7 @@ replacing the individual models for each component.
 
 import os
 import numpy as np
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Union
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -28,8 +28,8 @@ from engines.qus.quantus.entrypoints import (
 )
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
 from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
-from src.qus.window_roi import POWER_CORRELATION_GUIDED, POWER_GUIDED_ROI, power_guided_roi_supported
-from engines.qus.quantus.seg_loading.power_spectrum import SpectrumBandwidth, apply_bandwidth_to_config
+# (the Guided ROI names are imported inside the methods that use them: importing src.qus.seg_loading here runs its
+# __init__, whose controller imports this module -> circular import at start-up)
 
 
 class ScanLoadingWorker(QThread):
@@ -37,7 +37,8 @@ class ScanLoadingWorker(QThread):
     finished = pyqtSignal(UltrasoundRfImage)
     error_msg = pyqtSignal(str)
 
-    def __init__(self, scan_type: str, image_path: str, phantom_path: Union[str, List[str]], scan_loader_kwargs: Dict[str, Any]):
+    def __init__(self, scan_type: str, image_path: str, phantom_path: Union[str, List[str]],
+                 scan_loader_kwargs: Dict[str, Any]):
         super().__init__()
         self.scan_type = scan_type
         self.image_path = image_path
@@ -184,11 +185,13 @@ class ApplicationModel(BaseModel):
         self._scan_loaders: Dict[str, Any] = {}
         self._selected_scan_type: Optional[str] = None
         self._image_data: Optional[UltrasoundRfImage] = None
+        self._full_image_data: Optional[UltrasoundRfImage] = None   # every cine frame (frame selection step)
+        self._included_frames: Optional[List[int]] = None           # chosen frames (None: all)
         self._scan_worker: Optional[ScanLoadingWorker] = None
 
-        # Spectrum check state (band accepted between image loading and segmentation)
-        self._spectrum_band: Optional[SpectrumBandwidth] = None
-        self._spectrum_sampling_frequency: Optional[float] = None  # Hz, as used for the band
+        # Band measured on the ROI screens (Guided / Automatic / Manual ROI), for the config step
+        self._roi_band = None   # RoiBand (src.qus.config_loading.roi_band)
+        self._roi_band_sampling_frequency: Optional[float] = None  # Hz, as used for the band
         
         # Segmentation loading state
         self._seg_loaders: Dict[str, Any] = {}
@@ -272,8 +275,28 @@ class ApplicationModel(BaseModel):
     
     @property
     def image_data(self) -> Optional[UltrasoundRfImage]:
-        """Get the currently loaded image data."""
+        """Get the currently loaded image data (only the included cine frames, after frame selection)."""
         return self._image_data
+
+    @property
+    def included_frames(self) -> Optional[List[int]]:
+        """Cine frames kept by the frame selection step (0-based in the full cine; None: all)."""
+        return self._included_frames
+
+    def set_included_frames(self, frames: Optional[List[int]]) -> None:
+        """Keep only these cine frames (0-based positions in the full cine) for the rest of the workflow;
+        None or every frame: the full cine. Later steps read image_data, so they see only these frames;
+        image_data.frame_indices gives each frame's original cine index."""
+        from engines.qus.quantus.image_loading.frame_selection import subset_frames
+        full = self._full_image_data
+        if full is None:
+            return
+        n = full.rf_data.shape[0] if getattr(full.rf_data, "ndim", 0) == 3 else 1
+        if frames is None or sorted(set(frames)) == list(range(n)):
+            self._image_data, self._included_frames = full, None
+        else:
+            self._image_data = subset_frames(full, frames)
+            self._included_frames = sorted(set(int(f) for f in frames))
 
     # DICOM Properties and Methods
     @property
@@ -419,7 +442,8 @@ class ApplicationModel(BaseModel):
             self._emit_error(f"Error getting compatible visualization functions: {e}")
             return []
 
-    def load_image(self, image_path: str, phantom_path: Union[str, List[str]] = "", scan_loader_kwargs: Dict[str, Any] = None) -> None:
+    def load_image(self, image_path: str, phantom_path: Union[str, List[str]] = "",
+                   scan_loader_kwargs: Dict[str, Any] = None) -> None:
         """
         Load scan image data.
         
@@ -435,7 +459,7 @@ class ApplicationModel(BaseModel):
         if scan_loader_kwargs is None:
             scan_loader_kwargs = {}
 
-        self.set_spectrum_band(None, None)  # a new image invalidates any accepted band
+        self.set_roi_band(None, None)  # a new image invalidates any band from an earlier ROI
         
         input_data = {
             'scan_type': self._selected_scan_type,
@@ -520,6 +544,8 @@ class ApplicationModel(BaseModel):
             hasattr(image_data, 'bmode') and image_data.bmode is not None):
             
             self._image_data = image_data
+            self._full_image_data = image_data
+            self._included_frames = None
 
             # Print NIfTI information if applicable
             scan_path = getattr(image_data, 'scan_path', '')
@@ -553,10 +579,12 @@ class ApplicationModel(BaseModel):
         if not self._seg_loaders:
             return []
         
+        from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI, guided_roi_supported
         names = [s.replace("_", " ").capitalize() for s in self._seg_loaders.keys()]
         names.append("Manual Segmentation")
-        if self._image_data is not None and power_guided_roi_supported(self._image_data):
-            names.append(POWER_GUIDED_ROI)
+        if self._image_data is not None and guided_roi_supported(self._image_data):
+            names.append(GUIDED_ROI)
+            names.append(AUTOMATIC_ROI)
         return names
     
     @property
@@ -584,9 +612,10 @@ class ApplicationModel(BaseModel):
         Returns:
             bool: True if successfully set, False otherwise
         """
+        from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI
         try:
-            if seg_type_display_name == POWER_GUIDED_ROI:
-                # the power-guided ROI is saved as a QuantUS ROI pickle, like a hand-drawn ROI
+            if seg_type_display_name in (GUIDED_ROI, AUTOMATIC_ROI):
+                # the Guided ROI is saved as a QuantUS ROI pickle, like a hand-drawn ROI
                 self._selected_seg_type = "pkl_roi"
                 return True
             if seg_type_display_name == "Manual Segmentation":
@@ -654,7 +683,7 @@ class ApplicationModel(BaseModel):
         if not os.path.exists(seg_path):
             self._emit_error(f"Segmentation file not found: {seg_path}")
             return
-        self._seg_path = seg_path   # the Power and Correlation Guided config reads a Power Guided ROI's details
+        self._seg_path = seg_path   # the Measured from the Data config reads a Guided ROI's details
         
         # Stop any existing worker
         if self._seg_worker and self._seg_worker.isRunning():
@@ -717,10 +746,12 @@ class ApplicationModel(BaseModel):
         if not self._config_loaders:
             return []
         
+        from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA, guided_roi_supported
         names = [s.replace("_", " ").capitalize() for s in self._config_loaders.keys()]
         names = [s.replace("rf", "RF").replace("config", "Config") for s in names]
-        if "custom" in self._config_loaders and self._image_data is not None                 and power_guided_roi_supported(self._image_data):
-            names.append(POWER_CORRELATION_GUIDED)
+        if ("custom" in self._config_loaders and self._image_data is not None
+                and guided_roi_supported(self._image_data)):
+            names.append(MEASURED_FROM_DATA)
         return names
     
     @property
@@ -743,13 +774,14 @@ class ApplicationModel(BaseModel):
         Returns:
             bool: True if successful, False otherwise
         """
+        from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA
         if not self._config_loaders:
             self._emit_error("No config loaders available")
             return False
         
         try:
-            if config_type_display_name == POWER_CORRELATION_GUIDED:
-                # the Power and Correlation Guided page fills in a Custom config
+            if config_type_display_name == MEASURED_FROM_DATA:
+                # the Measured from the Data page fills in a Custom config
                 self._selected_config_type = "custom"
                 return True
             # Convert display name back to internal name
@@ -841,34 +873,36 @@ class ApplicationModel(BaseModel):
         self._config_data = config_data
         self.config_loaded.emit(config_data)
     
-    # Spectrum check
+    # Band measured on the ROI screens
     @property
-    def spectrum_band(self) -> Optional[SpectrumBandwidth]:
-        """Analysis band accepted in the spectrum check step, or None if skipped."""
-        return self._spectrum_band
+    def roi_band(self):
+        """Analysis band measured on the ROI screen (shared by sample and reference), or None."""
+        return self._roi_band
 
     @property
-    def spectrum_sampling_frequency(self) -> Optional[float]:
-        """Sampling frequency (Hz) the accepted spectrum band was computed with."""
-        return self._spectrum_sampling_frequency
+    def roi_band_sampling_frequency(self) -> Optional[float]:
+        """Sampling frequency (Hz) the ROI band was computed with."""
+        return self._roi_band_sampling_frequency
 
-    def set_spectrum_band(self, band: Optional[SpectrumBandwidth], sampling_frequency: Optional[float]) -> None:
-        self._spectrum_band = band
-        self._spectrum_sampling_frequency = sampling_frequency
+    def set_roi_band(self, band, sampling_frequency: Optional[float]) -> None:
+        """band: a RoiBand (src.qus.config_loading.roi_band) or None."""
+        self._roi_band = band
+        self._roi_band_sampling_frequency = sampling_frequency
 
-    def _apply_spectrum_band(self, config_data: RfAnalysisConfig) -> None:
-        """Override a loaded config's analysis band / center frequency with the accepted band.
+    def _apply_roi_band(self, config_data: RfAnalysisConfig) -> None:
+        """Override a loaded config's analysis band / center frequency with the ROI band.
 
         Not applied to the Custom config, whose form is pre-filled with the band instead so
         values the user typed are never silently replaced.
         """
-        if self._spectrum_band is None or self._selected_config_type == "custom":
+        if self._roi_band is None or self._selected_config_type == "custom":
             return
-        apply_bandwidth_to_config(config_data, self._spectrum_band)
+        from src.qus.config_loading.roi_band import apply_band_to_config   # (here: config_loading imports this module)
+        apply_band_to_config(config_data, self._roi_band)
         cfg_fs = getattr(config_data, "sampling_frequency", None)
-        if cfg_fs and self._spectrum_sampling_frequency and \
-                abs(cfg_fs - self._spectrum_sampling_frequency) > 0.01 * cfg_fs:
-            print(f"WARNING: spectrum band was computed at fs = {self._spectrum_sampling_frequency / 1e6:.3f} MHz "
+        if cfg_fs and self._roi_band_sampling_frequency and \
+                abs(cfg_fs - self._roi_band_sampling_frequency) > 0.01 * cfg_fs:
+            print(f"WARNING: the ROI band was computed at fs = {self._roi_band_sampling_frequency / 1e6:.3f} MHz "
                   f"but the config uses {cfg_fs / 1e6:.3f} MHz")
 
     def _on_config_loading_complete(self, config_data: RfAnalysisConfig) -> None:
@@ -882,7 +916,7 @@ class ApplicationModel(BaseModel):
         
         # Check if loading was successful
         if config_data and hasattr(config_data, 'transducer_freq_band'):
-            self._apply_spectrum_band(config_data)
+            self._apply_roi_band(config_data)
             self._config_data = config_data
             self.config_loaded.emit(config_data)
         else:

@@ -2,7 +2,7 @@
 Config Type Selection Widget for Config Loading
 
 Option cards for the analysis configuration (the generated .ui's dropdown is hidden and replaced):
-  Guided Config Setting Selection  multitaper spectra over the ROI (any 2D ROI on the RF data)
+  Measured from the Data      multitaper spectra over the ROI (any 2D ROI on the RF data)
   Probe Preset                one card for every scanner preset loader; a dropdown on the card
                               starts on the preset matching the scan's probe (if known)
   Custom                      parameters entered by hand
@@ -18,17 +18,17 @@ from PyQt6.QtWidgets import QComboBox, QVBoxLayout, QWidget
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.config_loading.ui.config_type_selection_ui import Ui_configTypeSelection
-from src.qus.widgets.option_cards import OptionCardGrid
-from src.qus.window_roi import POWER_CORRELATION_GUIDED
-from src.qus.window_roi.probe import detect_probe_preset
+from src.qus.seg_loading.views.option_cards import OptionCardGrid
+from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA
+from src.qus.seg_loading.guided_roi.probe import detect_probe_preset
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg
 
 CUSTOM = "Custom"
 LOAD_FROM_FILE = "Pkl RF"   # display name of the pkl_rf loader
 # config types that are not scanner presets; every other loader goes into the Probe Preset card
-NOT_PRESETS = {CUSTOM, LOAD_FROM_FILE, POWER_CORRELATION_GUIDED}
-# probe detected from the scan (window_roi.probe) -> preset display name
-PROBE_TO_PRESET = {"C3": "Clarius C3", "L15": "Clarius L15"}
+NOT_PRESETS = {CUSTOM, LOAD_FROM_FILE, MEASURED_FROM_DATA}
+# probe detected from the scan (seg_loading.guided_roi.probe) -> preset display name
+PROBE_TO_PRESET = {"C3": "Clarius C3", "L15": "Clarius L15", "L20": "Clarius L20"}
 
 ACCEPT_STYLE = """
 QPushButton {
@@ -85,7 +85,7 @@ class ConfigTypeSelectionWidget(QWidget, BaseViewMixin):
         self._seg_data = seg_data
         self._loader_names: List[str] = []
         self._presets: Dict[str, str] = {}          # card label -> config type display name
-        self._power_guided_roi = False              # a 2D ROI on the RF data (any segmentation type)
+        self._measured_from_data_available = False              # a 2D ROI on the RF data (any segmentation type)
         self._detected_probe = detect_probe_preset(image_data)
 
         self._setup_ui()
@@ -113,9 +113,10 @@ class ConfigTypeSelectionWidget(QWidget, BaseViewMixin):
         self._preset_combo = QComboBox()
         self._preset_combo.setPlaceholderText("Choose a preset...")
         self._cards = OptionCardGrid([
-            {"key": "power", "title": "Guided Config Setting Selection",
-             "description": "Correlation lengths and multitaper spectra in your ROI set the window sizes and band",
-             "badge": "guided"},
+            {"key": "power", "title": MEASURED_FROM_DATA,
+             "description": "Window sizes from speckle correlation lengths and the analysis band from multitaper "
+                            "spectra in your ROI, checked against the reference on every chosen cine frame",
+             "badge": "measured"},
             {"key": "preset", "title": "Probe Preset",
              "description": "Standard analysis settings for a scanner / probe",
              "badge": "preset", "extra": self._preset_combo},
@@ -170,9 +171,9 @@ class ConfigTypeSelectionWidget(QWidget, BaseViewMixin):
         self._preset_combo.blockSignals(False)
         self._update_cards()
 
-    def set_power_guided_roi(self, available: bool) -> None:
-        """Whether Power & Correlation Guided can run on this segmentation (a 2D ROI on the RF data)."""
-        self._power_guided_roi = bool(available)
+    def set_measured_from_data_available(self, available: bool) -> None:
+        """Whether Measured from the Data can run on this segmentation (a 2D ROI on the RF data)."""
+        self._measured_from_data_available = bool(available)
         self._update_cards()
 
     def _default_preset(self) -> Optional[str]:
@@ -185,9 +186,9 @@ class ConfigTypeSelectionWidget(QWidget, BaseViewMixin):
 
     def _update_cards(self) -> None:
         names = set(self._loader_names)
-        if POWER_CORRELATION_GUIDED not in names:
+        if MEASURED_FROM_DATA not in names:
             power = (False, "Not available for this scan")
-        elif not self._power_guided_roi:
+        elif not self._measured_from_data_available:
             power = (False, "Needs a 2D ROI on the RF data")
         else:
             power = (True, "")
@@ -217,7 +218,7 @@ class ConfigTypeSelectionWidget(QWidget, BaseViewMixin):
         """The selected config type display name ('' if none / no preset chosen)."""
         key = self._cards.selected()
         if key == "power":
-            return POWER_CORRELATION_GUIDED
+            return MEASURED_FROM_DATA
         if key == "preset":
             return self._presets.get(self._preset_combo.currentText(), "")
         if key == "custom":

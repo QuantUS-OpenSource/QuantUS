@@ -1,6 +1,6 @@
-"""Power Guided ROI Selection (a segmentation type), on one screen: the probe preset is detected from
+"""Guided ROI (a segmentation type), on one screen: the probe preset is detected from
 the scan, the correlation lengths on the reference phantom give the window size, and the first-pass
-power check runs with it automatically, so the user just draws the ROI (DrawROIWithBand) and accepts.
+power check runs with it automatically, so the user just draws the ROI and accepts.
 'Adjust window sizes...' opens the correlation-length settings / plots and first-pass options in a
 dialog; any change there reruns the first pass. The accepted ROI is saved as a QuantUS ROI pickle
 and loaded with pkl_roi.
@@ -13,15 +13,13 @@ window over those -> first pass again if the window changed (a few rounds at mos
 from typing import Optional
 
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QDialog, QGroupBox, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from src.qus.mvc.base_view import BaseViewMixin
-from src.qus.window_roi import POWER_GUIDED_ROI, power_guided_roi_supported  # noqa: F401 (re-export)
-from src.qus.window_roi.probe import detect_probe_preset
-from src.qus.window_roi.windows import WINDOW_MAX_DEPTH_MM, usable_depth_range
+from src.qus.seg_loading.guided_roi.probe import detect_probe_preset
+from src.qus.seg_loading.guided_roi.windows import WINDOW_MAX_DEPTH_MM, usable_depth_range
 
 MAX_WINDOW_ROUNDS = 3   # first pass -> usable depths -> window -> first pass ...
-from .common import MUTED
 from .correlation_page import CorrelationPage
 from .roi_band_page import RoiBandPage
 
@@ -32,13 +30,13 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
     close_requested = pyqtSignal()
     user_action = pyqtSignal(str, object)
 
-    def __init__(self, image_data, parent: Optional[QWidget] = None):
+    def __init__(self, image_data, parent: Optional[QWidget] = None, auto: bool = False):
         QWidget.__init__(self, parent)
         self.__init_base_view__(parent)
         self._detected_preset = detect_probe_preset(image_data)
         self._rounds = 0
 
-        self._roi = RoiBandPage(image_data)
+        self._roi = RoiBandPage(image_data, auto=auto)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._roi)
@@ -47,6 +45,7 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
         # starts computing right away (with the detected preset, if any)
         self._correlation = CorrelationPage(image_data, preset=self._detected_preset)
         self._correlation.set_dialog_mode()
+        self._correlation.add_measurement_row("Power check depth step:", self._roi.step_box)
         self._dialog_layout.insertWidget(0, self._correlation, 1)
 
         self._correlation.computed.connect(self._apply_correlation)
@@ -58,14 +57,12 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
 
     def _build_dialog(self) -> QDialog:
         dialog = QDialog(self)
-        dialog.setWindowTitle("Window sizes (correlation lengths) & first pass")
+        dialog.setWindowTitle("Window sizes (correlation lengths) & power check")
         dialog.setModal(True)
         dialog.resize(1350, 800)
         self._dialog_layout = QVBoxLayout(dialog)
-        bottom = QHBoxLayout()
-        first_pass = QGroupBox("First pass")
-        QVBoxLayout(first_pass).addWidget(self._roi.advanced_widget)
-        bottom.addWidget(first_pass, 1)
+        bottom = QHBoxLayout()                         # power check / save: sections in the left panel (below)
+        bottom.addStretch(1)
         done = QPushButton("Done")
         done.clicked.connect(dialog.accept)
         bottom.addWidget(done)
@@ -103,27 +100,36 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
             source = f"{preset} preset"
         lim = w.get("limited_to_mm")
         cap = WINDOW_MAX_DEPTH_MM.get(preset)
-        if lim and self._correlation.window_depths is not None:
-            depths = f"max over the usable depths {max(lim[0], 0):.0f}-{lim[1]:.0f} mm"
+        if lim and self._correlation.window_depths is not None:   # displayed in cm (settings stay in mm)
+            depths = f"max over the usable depths {max(lim[0], 0) / 10:.1f}-{lim[1] / 10:.1f} cm"
         elif lim:
-            depths = f"max down to {lim[1]:.0f} mm; narrowing to the usable depths after the first pass..."
+            depths = f"max down to {lim[1] / 10:.1f} cm; narrowing to the usable depths after the power check..."
         else:
-            depths = "all depths; narrowing to the usable depths after the first pass..."
+            depths = "all depths; narrowing to the usable depths after the power check..."
         if cap is not None:
-            depths += f", {preset} limit {cap:g} mm"
+            depths += f", {preset} limit {cap / 10:g} cm"
         self._roi.set_window_summary(
+            f"<b>Window</b>: {w['ax_window_mm']:.1f} × {w['lat_window_mm']:.1f} mm (axial × lateral)",
             f"<b>Window</b>: {w['ax_window_mm']:.1f} mm axial × {w['lat_window_mm']:.1f} mm lateral<br>"
-            f"<span style='color:{MUTED}'>From correlation lengths on the reference phantom ({source}; "
-            f"{depths})</span>")
-        # saved with the ROI: the Power and Correlation Guided config re-measures inside the ROI with these
+            f"From correlation lengths on the reference phantom ({source}; {depths})")
+        # saved with the ROI: the Measured from the Data config re-measures inside the ROI with these
         self._roi.correlation_settings = dict(self._correlation.settings(), preset=preset)
         self._roi.set_windows(w["ax_window_mm"], w["lat_window_mm"])
 
     def _on_accepted(self, data: dict) -> None:
-        self.roi_accepted.emit(dict(data, seg_loader_kwargs={}, correlation=self._correlation.result))
+        self.roi_accepted.emit(dict(data, seg_loader_kwargs={}, correlation=self._correlation.result,
+                                    **self._band_for_config(data.get("roi"))))
 
-    def show_roi_page(self) -> None:
-        pass  # single screen
+    def _band_for_config(self, roi) -> dict:
+        """The ROI's band (shared by sample and reference in every depth row) for the config step, as Manual
+        Segmentation / Load ROI send theirs."""
+        from engines.qus.quantus.seg_loading.correlation_length.roi import valid_band
+        from src.qus.config_loading.roi_band import RoiBand
+        b = getattr(roi, "band", None)
+        if b is None or not valid_band((b.f_low_roi, b.f_high_roi)):
+            return {}
+        fs = float(getattr(self._roi._image, "sampling_frequency", 0) or 0)
+        return {"roi_band": RoiBand.from_mhz(b.f_low_roi, b.f_high_roi), "sampling_frequency": fs}
 
     def shutdown(self) -> None:
         """Wait for any running computation before the widget is deleted."""

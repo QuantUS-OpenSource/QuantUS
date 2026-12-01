@@ -10,7 +10,7 @@ import pickle
 from pathlib import Path
 from typing import Optional
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QWidget, QMessageBox, QFileDialog
+from PyQt6.QtWidgets import QWidget, QMessageBox, QFileDialog, QHBoxLayout, QPushButton
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.config_loading.ui.config_preview_ui import Ui_configPreview
@@ -31,6 +31,7 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
     
     config_confirmed = pyqtSignal(RfAnalysisConfig)  # config_data
     back_requested = pyqtSignal()
+    edit_requested = pyqtSignal(RfAnalysisConfig)   # open the Custom form pre-filled with this config
     
     # ============================================================================
     # INITIALIZATION
@@ -71,11 +72,30 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         self._ui.image_path_input.setText(self._image_data.scan_name)
         self._ui.phantom_path_input.setText(self._image_data.phantom_name)
 
+        # "Edit these settings" next to "Save Configuration" (presets only; see set_editable)
+        self._edit_button = QPushButton("Edit these settings")
+        self._edit_button.setMinimumSize(191, 41)
+        self._edit_button.setMaximumSize(191, 41)
+        self._edit_button.setStyleSheet(self._ui.save_option_button.styleSheet())
+        self._edit_button.setToolTip("Open the Custom form filled in with these values, to change any of them "
+                                     "(e.g. the overlaps).")
+        layout = self._ui.config_confirm_layout
+        idx = layout.indexOf(self._ui.save_option_button)
+        layout.removeWidget(self._ui.save_option_button)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self._edit_button)
+        row.addWidget(self._ui.save_option_button)
+        row.addStretch()
+        layout.insertLayout(idx, row)
+        self._edit_button.hide()
+
     def _connect_signals(self) -> None:
         """Connect widget signals."""
         self._ui.back_button.clicked.connect(self._on_back_clicked)
         self._ui.confirm_config_button.clicked.connect(self._on_confirm_clicked)
         self._ui.save_option_button.clicked.connect(self._on_save_menu_clicked)
+        self._edit_button.clicked.connect(self._on_edit_clicked)
         self._ui.back_from_save_button.clicked.connect(self._on_back_from_save)
         self._ui.save_config_button.clicked.connect(self._on_save_config)
         self._ui.choose_save_folder_button.clicked.connect(self._select_dest_folder)
@@ -94,6 +114,11 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         """
         self._config_data = config_data
         self._update_display()
+
+    def set_editable(self, editable: bool) -> None:
+        """Show "Edit these settings" (for presets / loaded files; not for Custom or Measured from the Data)."""
+        self._editable = editable
+        self._edit_button.setVisible(editable and self._ui.save_option_button.isVisibleTo(self))
 
     def show_error(self, error_message: str) -> None:
         """
@@ -134,11 +159,13 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         """Handle save menu button click."""
         self._show_save_menu()
         self._ui.save_option_button.hide()
+        self._edit_button.hide()
 
     def _on_back_from_save(self) -> None:
         """Handle back button click from save menu."""
         self._hide_save_menu()
         self._ui.save_option_button.show()
+        self._edit_button.setVisible(getattr(self, "_editable", False))
 
     def _on_save_config(self) -> None:
         """Handle save configuration button click."""
@@ -155,9 +182,13 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         full_save_path = full_save_path.with_suffix('.pkl')
 
         try:
+            import copy
+            saved = copy.copy(self._config_data)
+            if getattr(saved, "precomputed_spectra", None) is not None:
+                saved.precomputed_spectra = None       # the spectra belong to this scan: not saved with the config
             with open(full_save_path, 'wb') as f:
                 pickle.dump({
-                    "Config": self._config_data,
+                    "Config": saved,
                     "Image Name": self._image_data.scan_name,
                     "Phantom Name": self._image_data.phantom_name,
                 }, f)
@@ -165,6 +196,10 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
             self._hide_save_menu()
         except Exception as e:
             self.show_error(f"Error saving configuration: {e}")
+
+    def _on_edit_clicked(self) -> None:
+        if self._config_data is not None:
+            self.edit_requested.emit(self._config_data)
 
     def _on_confirm_clicked(self) -> None:
         """Handle confirm button click."""
@@ -256,7 +291,7 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         ui.axWinSizeLabel.setText("Axial Window Size:")
         ui.latWinSizeLabel.setText("Lateral Window Size:")
         ui.windowThreshLabel.setText("Window Inclusion Coverage:")   # config.window_thresh
-        ui.windowThreshLabel.setToolTip("A window is analysed only if more than this share of it lies inside the ROI.")
+        ui.windowThreshLabel.setToolTip("A window is analysed only if at least this share of it lies inside the ROI.")
         ui.axialOverlapLabel.setText("Axial Overlap:")
         ui.lateralOverlapLabel.setText("Lateral Overlap:")
         ui.axWinSizeValue.setText(self._axial_size_text(cfg))
@@ -264,6 +299,8 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         ui.windowThreshValue.setText(_with_unit(_num(cfg.window_thresh * 100), "%"))
         ui.axialOverlapValue.setText(_with_unit(_num(cfg.axial_overlap * 100), "%"))
         ui.lateralOverlapValue.setText(_with_unit(_num(cfg.lateral_overlap * 100), "%"))
+
+        self._show_precomputed_note(cfg)
 
         # Update 3D parameters
         if self._image_data.spatial_dims == 3:
@@ -273,6 +310,35 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
             ui.coronalOverlapValue.setText(_with_unit(_num(cfg.coronal_overlap * 100), "%"))
         else:
             self._ui.group3d.hide()
+
+    def _show_precomputed_note(self, cfg) -> None:
+        """Measured from the Data: the spectra are passed to the analysis too (a note under the windowing box)."""
+        pre = getattr(cfg, "precomputed_spectra", None)
+        note = getattr(self, "_precomputed_note", None)
+        if note is None:
+            from PyQt6.QtWidgets import QLabel
+            note = QLabel()
+            note.setWordWrap(True)
+            note.setStyleSheet("QLabel { color: rgb(189, 189, 189); font-size: 13px; }")
+            self._ui.window_layout.addRow(note)
+            self._precomputed_note = note
+        if pre is None:
+            note.hide()
+            return
+        try:
+            from engines.qus.quantus.seg_loading.power_spectrum_mtm import METHOD_LABELS
+            method = METHOD_LABELS.get(pre.method, pre.method)
+            n_ax, n_lat = pre.estimate.grid.shape
+            n_frames = len(pre.frames)
+        except Exception:
+            method, n_ax, n_lat, n_frames = getattr(pre, "method", "?"), "?", "?", "?"
+        note.setText(f"Power spectra ({method}, {n_frames} frame{'s' if n_frames != 1 else ''}) are passed to the "
+                     "analysis (not recomputed).")
+        note.setToolTip(f"Computed in Measured from the Data: the analysis uses their windows ({n_ax} x {n_lat} grid, "
+                        "built with the window sizes and overlaps above) and their spectra.\nWith attenuation or BSC "
+                        "(transmission compensation) selected, the analysis instead builds its own windows from these "
+                        "settings and computes the spectra itself, as before.")
+        note.show()
 
     def _select_dest_folder(self) -> None:
         """

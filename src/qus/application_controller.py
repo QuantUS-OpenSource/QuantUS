@@ -11,19 +11,14 @@ from PyQt6.QtCore import QObject, pyqtSignal, QEvent
 from .application_model import ApplicationModel
 from src.qus.image_loading.image_loading_view_coordinator import ImageLoadingViewCoordinator
 from src.qus.image_loading.image_loading_controller import ImageLoadingController
-from src.qus.spectrum_check.spectrum_check_controller import SpectrumCheckController, spectrum_check_supported
-from src.qus.seg_spectrum_check import SegSpectrumCheckController
 from src.qus.seg_loading.seg_loading_controller import SegmentationLoadingController
+from src.qus.image_loading.frame_selection import frame_selection_needed
 from src.qus.config_loading.config_loading_controller import ConfigLoadingController
 from src.qus.analysis_loading.analysis_loading_controller import AnalysisLoadingController
 from src.qus.visualization_loading.visualization_loading_controller import VisualizationLoadingController
 from src.qus.export_loading.export_loading_controller import ExportLoadingController
 from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
-
-# Spectrum Check step (Yuanshan Wu): optional, between segmentation and config loading. The user
-# opts in with the "Include spectrum check after segmentation" toggle on the segmentation type
-# screen (not offered for Power Guided ROI, which has its own band check).
 
 
 class ApplicationController(QObject):
@@ -50,8 +45,8 @@ class ApplicationController(QObject):
         
         # Controllers for different screens (using the same model)
         self._image_loading_controller: Optional[ImageLoadingController] = None
-        self._spectrum_check_controller: Optional[SpectrumCheckController] = None
         self._segmentation_controller: Optional[SegmentationLoadingController] = None
+        self._frame_selection_page = None   # cine frame selection (between image loading and segmentation)
         self._config_loading_controller: Optional[ConfigLoadingController] = None
         self._analysis_loading_controller: Optional[AnalysisLoadingController] = None
         self._visualization_loading_controller: Optional[VisualizationLoadingController] = None
@@ -59,7 +54,6 @@ class ApplicationController(QObject):
         
         # Data storage
         self._image_data: Optional[UltrasoundRfImage] = None
-        self._spectrum_check_requested = False  # toggle on the segmentation type screen
         self._seg_data: Optional[BmodeSeg] = None
         self._config_data: Optional[RfAnalysisConfig] = None
         
@@ -146,7 +140,7 @@ class ApplicationController(QObject):
         
     def _connect_model_signals(self) -> None:
         """Connect unified model signals to application controller."""
-        self._model.image_loaded.connect(self._initialize_segmentation_loading)
+        self._model.image_loaded.connect(self._on_image_loaded)
         self._model.error_occurred.connect(self._on_model_error)
         
     def _initialize_image_loading(self) -> None:
@@ -164,63 +158,58 @@ class ApplicationController(QObject):
         self._widget_stack.addWidget(self._image_loading_controller.view)
         self._widget_stack.setCurrentWidget(self._image_loading_controller.view)
         
-    def _initialize_spectrum_check(self, image_data: UltrasoundRfImage, seg_data: BmodeSeg) -> None:
-        """
-        Initialize the spectrum check screen (sample vs. phantom ROI power spectra), shown
-        between segmentation and config loading when the user turned it on. Data it can't
-        handle (e.g. 3D volumes) goes straight to config loading.
+    # ------------------------------------------------------------------ cine frame selection
+    def _on_image_loaded(self, image_data: UltrasoundRfImage) -> None:
+        """A cine goes to the frame selection page first; anything else straight to segmentation."""
+        self._cleanup_frame_selection()
+        if frame_selection_needed(image_data):
+            self._initialize_frame_selection(image_data)
+        else:
+            self._initialize_segmentation_loading(image_data)
 
-        Args:
-            image_data: Loaded image data
-            seg_data: Confirmed segmentation
-        """
-        if self._spectrum_check_controller:
-            self._cleanup_spectrum_check()
-        self._model.set_spectrum_band(None, None)
+    def _initialize_frame_selection(self, image_data: UltrasoundRfImage) -> None:
+        from src.qus.image_loading.frame_selection.frame_selection_page import FrameSelectionPage
+        page = FrameSelectionPage(image_data, included=self._model.included_frames)
+        page.frames_accepted.connect(self._on_frames_accepted)
+        page.back_requested.connect(self._navigate_to_image_loading)
+        self._frame_selection_page = page
+        self._widget_stack.addWidget(page)
+        self._widget_stack.setCurrentWidget(page)
 
-        if not spectrum_check_supported(image_data):
-            self._initialize_config_loading(image_data, seg_data)
-            return
-
+    def _on_frames_accepted(self, frames) -> None:
+        """Keep only the chosen frames (in the model) and go on to segmentation with them."""
         try:
-            # sample / reference ROIs start from the segmentation's bounding box
-            self._spectrum_check_controller = SegSpectrumCheckController(self._model, image_data, seg_data)
+            self._model.set_included_frames(frames)
         except Exception as e:
-            print(f"WARNING: Spectrum check unavailable ({e}); continuing to config loading")
-            self._spectrum_check_controller = None
-            self._initialize_config_loading(image_data, seg_data)
+            self._on_model_error(f"Could not keep the chosen frames: {e}")
             return
+        if self._segmentation_controller:
+            self._cleanup_segmentation_loading()
+        self._initialize_segmentation_loading(self._model.image_data)
 
-        self._spectrum_check_controller.user_action.connect(self._on_spectrum_check_action)
-        self._spectrum_check_controller.back_requested.connect(self._navigate_back_from_spectrum_check)
-        self._widget_stack.addWidget(self._spectrum_check_controller.get_widget())
-        self._widget_stack.setCurrentWidget(self._spectrum_check_controller.get_widget())
+    def _navigate_back_from_segmentation(self) -> None:
+        """Back from the segmentation type: to the frame selection page (cine), else image loading."""
+        if self._frame_selection_page is None:
+            self._navigate_to_image_loading()
+            return
+        self._model.set_roi_band(None, None)
+        if self._segmentation_controller:
+            self._cleanup_segmentation_loading()
+        self._seg_data = None
+        self._config_data = None
+        self._widget_stack.setCurrentWidget(self._frame_selection_page)
 
-    def _on_spectrum_check_action(self, action_name: str, action_data) -> None:
-        """Band accepted or skipped: continue to config loading."""
-        if action_name == 'spectrum_check_completed':
-            image_data = self._model.image_data if self._model.image_data is not None else self._image_data
-            seg_data = self._model.seg_data if self._model.seg_data is not None else self._seg_data
-            self._initialize_config_loading(image_data, seg_data)
-
-    def _navigate_back_from_spectrum_check(self) -> None:
-        """Back from the spectrum check: return to the segmentation screen."""
-        self._cleanup_spectrum_check()
-        self._model.set_spectrum_band(None, None)
-        self._navigate_to_segmentation_loading()
-
-    def _cleanup_spectrum_check(self) -> None:
-        """Clean up spectrum check controller resources."""
+    def _cleanup_frame_selection(self) -> None:
+        page = self._frame_selection_page
+        self._frame_selection_page = None
+        if page is None:
+            return
         try:
-            if self._spectrum_check_controller:
-                widget = self._spectrum_check_controller.get_widget()
-                if widget is not None:
-                    self._widget_stack.removeWidget(widget)
-                    widget.deleteLater()
-                self._spectrum_check_controller.cleanup()
+            page.shutdown()
+            self._widget_stack.removeWidget(page)
+            page.deleteLater()
         except Exception as e:
-            print(f"Warning: Error during spectrum check cleanup: {e}")
-        self._spectrum_check_controller = None
+            print(f"Warning: Error during frame selection cleanup: {e}")
 
     def _initialize_segmentation_loading(self, image_data: UltrasoundRfImage) -> None:
         """
@@ -237,7 +226,7 @@ class ApplicationController(QObject):
         
         # Connect to handle segmentation actions
         self._segmentation_controller.view.user_action.connect(self._on_segmentation_action)
-        self._segmentation_controller.view.back_requested.connect(self._navigate_to_image_loading)
+        self._segmentation_controller.view.back_requested.connect(self._navigate_back_from_segmentation)
         
         # Add to stack and show
         self._widget_stack.addWidget(self._segmentation_controller.view)
@@ -319,9 +308,7 @@ class ApplicationController(QObject):
             action_data: Data associated with the action
         """
         if action_name == 'seg_type_selected':
-            # {'seg_type': ..., 'spectrum_check': bool} from the segmentation type screen
-            self._spectrum_check_requested = bool(isinstance(action_data, dict) and action_data.get('spectrum_check'))
-            self._model.set_spectrum_band(None, None)
+            self._model.set_roi_band(None, None)   # a band from an earlier ROI no longer applies
         elif action_name == 'segmentation_confirmed':
             self._seg_data = self._segmentation_controller.get_loaded_segmentation()
             model_image_data = self._model.image_data
@@ -329,10 +316,7 @@ class ApplicationController(QObject):
             # Use the model data instead of potentially stale controller data
             image_data_to_use = model_image_data if model_image_data is not None else self._image_data
 
-            if self._spectrum_check_requested:
-                self._initialize_spectrum_check(image_data_to_use, self._seg_data)
-            else:
-                self._initialize_config_loading(image_data_to_use, self._seg_data)
+            self._initialize_config_loading(image_data_to_use, self._seg_data)
             
     def _on_config_action(self, action_name: str, action_data) -> None:
         """
@@ -454,12 +438,11 @@ class ApplicationController(QObject):
         if self._image_loading_controller:
             self._image_loading_controller.reset_view()
             
-        # Clean up segmentation and spectrum check controllers
+        # Clean up frame selection and segmentation
+        self._cleanup_frame_selection()
         if self._segmentation_controller:
             self._cleanup_segmentation_loading()
-        if self._spectrum_check_controller:
-            self._cleanup_spectrum_check()
-        self._model.set_spectrum_band(None, None)
+        self._model.set_roi_band(None, None)
             
         # Show image loading screen
         if self._image_loading_controller:
@@ -473,14 +456,8 @@ class ApplicationController(QObject):
         self._config_data = None
         
     def _navigate_back_from_config_loading(self) -> None:
-        """Back from config loading: to the spectrum check if it was used, else segmentation."""
-        if self._spectrum_check_controller is None:
-            self._navigate_to_segmentation_loading()
-            return
-        if self._config_loading_controller:
-            self._cleanup_config_loading()
-        self._config_data = None
-        self._widget_stack.setCurrentWidget(self._spectrum_check_controller.get_widget())
+        """Back from config loading: to segmentation."""
+        self._navigate_to_segmentation_loading()
 
     def _navigate_to_segmentation_loading(self) -> None:
         """Navigate to segmentation loading screen."""
@@ -651,8 +628,9 @@ class ApplicationController(QObject):
 
     def show(self) -> None:
         """Show the main application window."""
-        # Ensure window is properly sized before showing
-        self._widget_stack.show()
+        # Open maximized (fills the screen, keeps the title bar and taskbar); the centred geometry set in
+        # _center_window_on_screen is what "restore down" goes back to
+        self._widget_stack.showMaximized()
         
         # Apply window state to ensure proper display
         self._widget_stack.raise_()
@@ -680,7 +658,7 @@ class ApplicationController(QObject):
             self._widget_stack.removeEventFilter(self)
             
         self._cleanup_image_loading()
-        self._cleanup_spectrum_check()
+        self._cleanup_frame_selection()
         self._cleanup_segmentation_loading()
         self._cleanup_config_loading()
         self._cleanup_analysis_loading()

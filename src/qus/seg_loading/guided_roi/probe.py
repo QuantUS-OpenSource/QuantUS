@@ -70,7 +70,7 @@ def detect_probe_preset(image_data) -> Optional[str]:
 
 # Known spectral nulls (MHz) per (probe preset, software version prefix): kept out of the analysis band
 # by the multitaper band (avoid_freq: peak searched above the null, band kept W away from it).
-# L20 on software 13.0.0 has a null at ~7.5 MHz (S1Study DetermineSpectralParameters / DetermineBandwidth).
+# L20 on software 13.0.0 has a null at ~7.5 MHz.
 KNOWN_SPECTRAL_NULLS = {
     ("L20", "13.0.0"): (7.5,),
 }
