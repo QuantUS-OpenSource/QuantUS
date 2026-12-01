@@ -55,7 +55,10 @@ class SegLoadingViewCoordinator(QStackedWidget):
         self._roi_drawing_widget: Optional[RoiDrawingWidget] = None
         self._voi_drawing_widget: Optional[VoiDrawingWidget] = None
         self._roi_preview_widget: Optional[RoiPreviewWidget] = None
-        
+        self._guided_roi_widget = None  # Guided ROI (src.qus.seg_loading.guided_roi)
+        self._auto_roi_widget = None   # Automatic ROI (the same screen in automatic mode)
+        self._manual_roi_widget = None # Manual Segmentation / Load ROI for 2D images (src.qus.seg_loading.guided_roi)
+
         # Current state
         self._selected_seg_type: Optional[str] = None
         self._seg_data: Optional[BmodeSeg] = None
@@ -118,15 +121,23 @@ class SegLoadingViewCoordinator(QStackedWidget):
         widgets_to_remove = [
             self._seg_file_widget,
             self._frame_selection_widget,
-            self._roi_drawing_widget, 
+            self._roi_drawing_widget,
             self._voi_drawing_widget,
-            self._roi_preview_widget
+            self._roi_preview_widget,
+            self._guided_roi_widget,
+            self._auto_roi_widget,
+            self._manual_roi_widget,
         ]
-        
+
         for widget in widgets_to_remove:
             if widget:
+                if hasattr(widget, "shutdown"):
+                    widget.shutdown()  # wait for running computations before deleting
                 self.removeWidget(widget)
                 widget.deleteLater()
+        self._guided_roi_widget = None
+        self._auto_roi_widget = None
+        self._manual_roi_widget = None
         
         # Reset widget references
         self._seg_file_widget = None
@@ -207,6 +218,40 @@ class SegLoadingViewCoordinator(QStackedWidget):
         self.addWidget(self._roi_drawing_widget)
         self.setCurrentWidget(self._roi_drawing_widget)
         
+    def show_guided_roi(self, auto: bool = False) -> None:
+        """Show Guided ROI: correlation-length windows -> first-pass power check ->
+        ROI drawn with a live band check (auto=True: Automatic ROI, the same screen placing the ROI
+        itself). The accepted ROI is saved as a QuantUS ROI pickle and loaded like a hand-drawn ROI
+        (pkl_roi) and confirmed without the preview page."""
+        from src.qus.seg_loading.guided_roi.views.window_roi_widget import WindowRoiWidget
+
+        attr = "_auto_roi_widget" if auto else "_guided_roi_widget"
+        widget = getattr(self, attr)
+        if widget is None:
+            widget = WindowRoiWidget(self._image_data, auto=auto)
+            widget.roi_accepted.connect(self._on_file_selected)
+            widget.back_requested.connect(self.reset_to_seg_type_selection)
+            self.addWidget(widget)
+            setattr(self, attr, widget)
+        self.setCurrentWidget(widget)
+
+    def show_manual_roi(self, load: bool = False) -> None:
+        """Manual Segmentation (load=False) or Load ROI (load=True) for 2D images: the B-mode with a frame bar,
+        an ROI drawn by points / freehand / rectangle on all frames or per frame (src.qus.seg_loading.guided_roi). The
+        accepted ROI is saved as a QuantUS ROI pickle and confirmed without the preview page."""
+        from src.qus.seg_loading.guided_roi.views.manual_roi_page import ManualRoiPage
+
+        if self._manual_roi_widget is not None:
+            self.removeWidget(self._manual_roi_widget)
+            self._manual_roi_widget.deleteLater()
+        widget = ManualRoiPage(self._image_data, load=load)
+        widget.roi_accepted.connect(self._on_file_selected)
+        widget.back_requested.connect(self.reset_to_seg_type_selection)
+        widget.close_requested.connect(self.close_requested.emit)
+        self._manual_roi_widget = widget
+        self.addWidget(widget)
+        self.setCurrentWidget(widget)
+
     def show_voi_drawing(self) -> None:
         """Show the VOI drawing widget for manual VOI creation."""
         # Create VOI drawing widget
@@ -243,7 +288,15 @@ class SegLoadingViewCoordinator(QStackedWidget):
         """Show the segmentation preview widget."""
         # Create preview widget
         self._current_seg_data = seg_data
-        
+
+        # Guided ROI: the ROI is already shown on the B-mode there, so skip the preview and
+        # confirm straight away (Back from config returns to the Guided ROI screen)
+        if self.currentWidget() is not None and self.currentWidget() in (self._guided_roi_widget,
+                                                                          self._auto_roi_widget,
+                                                                          self._manual_roi_widget):
+            self._on_segmentation_confirmed(seg_data)
+            return
+
         if self._image_data.spatial_dims == 2:
             self._roi_preview_widget = RoiPreviewWidget(
                 seg_data,
@@ -282,15 +335,13 @@ class SegLoadingViewCoordinator(QStackedWidget):
     def _on_seg_type_selected(self, seg_type_name: str) -> None:
         """
         Handle segmentation type selection from the seg type widget.
-        
+
         Args:
             seg_type_name: Selected segmentation type name
         """
         self._selected_seg_type = seg_type_name
-        
-        # Emit signal to controller
         self._emit_user_action('seg_type_selected', seg_type_name)
-    
+
     def _on_file_selected(self, file_data: dict) -> None:
         """
         Handle file selection from the file selection widget.
@@ -324,7 +375,9 @@ class SegLoadingViewCoordinator(QStackedWidget):
     def _on_preview_back(self) -> None:
         """Handle back request from preview widget."""
         # Go back to file selection or ROI drawing depending on workflow
-        if self._roi_drawing_widget:
+        if self._guided_roi_widget:
+            self.setCurrentWidget(self._guided_roi_widget)
+        elif self._roi_drawing_widget:
             self.setCurrentWidget(self._roi_drawing_widget)
         elif self._voi_drawing_widget:
             self.setCurrentWidget(self._voi_drawing_widget)

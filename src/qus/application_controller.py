@@ -12,6 +12,7 @@ from .application_model import ApplicationModel
 from src.qus.image_loading.image_loading_view_coordinator import ImageLoadingViewCoordinator
 from src.qus.image_loading.image_loading_controller import ImageLoadingController
 from src.qus.seg_loading.seg_loading_controller import SegmentationLoadingController
+from src.qus.image_loading.frame_selection import frame_selection_needed
 from src.qus.config_loading.config_loading_controller import ConfigLoadingController
 from src.qus.analysis_loading.analysis_loading_controller import AnalysisLoadingController
 from src.qus.visualization_loading.visualization_loading_controller import VisualizationLoadingController
@@ -45,6 +46,7 @@ class ApplicationController(QObject):
         # Controllers for different screens (using the same model)
         self._image_loading_controller: Optional[ImageLoadingController] = None
         self._segmentation_controller: Optional[SegmentationLoadingController] = None
+        self._frame_selection_page = None   # cine frame selection (between image loading and segmentation)
         self._config_loading_controller: Optional[ConfigLoadingController] = None
         self._analysis_loading_controller: Optional[AnalysisLoadingController] = None
         self._visualization_loading_controller: Optional[VisualizationLoadingController] = None
@@ -138,7 +140,7 @@ class ApplicationController(QObject):
         
     def _connect_model_signals(self) -> None:
         """Connect unified model signals to application controller."""
-        self._model.image_loaded.connect(self._initialize_segmentation_loading)
+        self._model.image_loaded.connect(self._on_image_loaded)
         self._model.error_occurred.connect(self._on_model_error)
         
     def _initialize_image_loading(self) -> None:
@@ -156,6 +158,59 @@ class ApplicationController(QObject):
         self._widget_stack.addWidget(self._image_loading_controller.view)
         self._widget_stack.setCurrentWidget(self._image_loading_controller.view)
         
+    # ------------------------------------------------------------------ cine frame selection
+    def _on_image_loaded(self, image_data: UltrasoundRfImage) -> None:
+        """A cine goes to the frame selection page first; anything else straight to segmentation."""
+        self._cleanup_frame_selection()
+        if frame_selection_needed(image_data):
+            self._initialize_frame_selection(image_data)
+        else:
+            self._initialize_segmentation_loading(image_data)
+
+    def _initialize_frame_selection(self, image_data: UltrasoundRfImage) -> None:
+        from src.qus.image_loading.frame_selection.frame_selection_page import FrameSelectionPage
+        page = FrameSelectionPage(image_data, included=self._model.included_frames)
+        page.frames_accepted.connect(self._on_frames_accepted)
+        page.back_requested.connect(self._navigate_to_image_loading)
+        self._frame_selection_page = page
+        self._widget_stack.addWidget(page)
+        self._widget_stack.setCurrentWidget(page)
+
+    def _on_frames_accepted(self, frames) -> None:
+        """Keep only the chosen frames (in the model) and go on to segmentation with them."""
+        try:
+            self._model.set_included_frames(frames)
+        except Exception as e:
+            self._on_model_error(f"Could not keep the chosen frames: {e}")
+            return
+        if self._segmentation_controller:
+            self._cleanup_segmentation_loading()
+        self._initialize_segmentation_loading(self._model.image_data)
+
+    def _navigate_back_from_segmentation(self) -> None:
+        """Back from the segmentation type: to the frame selection page (cine), else image loading."""
+        if self._frame_selection_page is None:
+            self._navigate_to_image_loading()
+            return
+        self._model.set_roi_band(None, None)
+        if self._segmentation_controller:
+            self._cleanup_segmentation_loading()
+        self._seg_data = None
+        self._config_data = None
+        self._widget_stack.setCurrentWidget(self._frame_selection_page)
+
+    def _cleanup_frame_selection(self) -> None:
+        page = self._frame_selection_page
+        self._frame_selection_page = None
+        if page is None:
+            return
+        try:
+            page.shutdown()
+            self._widget_stack.removeWidget(page)
+            page.deleteLater()
+        except Exception as e:
+            print(f"Warning: Error during frame selection cleanup: {e}")
+
     def _initialize_segmentation_loading(self, image_data: UltrasoundRfImage) -> None:
         """
         Initialize the segmentation loading screen.
@@ -171,7 +226,7 @@ class ApplicationController(QObject):
         
         # Connect to handle segmentation actions
         self._segmentation_controller.view.user_action.connect(self._on_segmentation_action)
-        self._segmentation_controller.view.back_requested.connect(self._navigate_to_image_loading)
+        self._segmentation_controller.view.back_requested.connect(self._navigate_back_from_segmentation)
         
         # Add to stack and show
         self._widget_stack.addWidget(self._segmentation_controller.view)
@@ -193,7 +248,7 @@ class ApplicationController(QObject):
         
         # Connect to handle config actions
         self._config_loading_controller.user_action.connect(self._on_config_action)
-        self._config_loading_controller.back_requested.connect(self._navigate_to_segmentation_loading)
+        self._config_loading_controller.back_requested.connect(self._navigate_back_from_config_loading)
         
         # Add to stack and show
         self._widget_stack.addWidget(self._config_loading_controller.get_widget())
@@ -252,7 +307,9 @@ class ApplicationController(QObject):
             action_name: Name of the action
             action_data: Data associated with the action
         """
-        if action_name == 'segmentation_confirmed':
+        if action_name == 'seg_type_selected':
+            self._model.set_roi_band(None, None)   # a band from an earlier ROI no longer applies
+        elif action_name == 'segmentation_confirmed':
             self._seg_data = self._segmentation_controller.get_loaded_segmentation()
             model_image_data = self._model.image_data
             
@@ -381,9 +438,11 @@ class ApplicationController(QObject):
         if self._image_loading_controller:
             self._image_loading_controller.reset_view()
             
-        # Clean up segmentation controller
+        # Clean up frame selection and segmentation
+        self._cleanup_frame_selection()
         if self._segmentation_controller:
             self._cleanup_segmentation_loading()
+        self._model.set_roi_band(None, None)
             
         # Show image loading screen
         if self._image_loading_controller:
@@ -396,6 +455,10 @@ class ApplicationController(QObject):
         self._seg_data = None
         self._config_data = None
         
+    def _navigate_back_from_config_loading(self) -> None:
+        """Back from config loading: to segmentation."""
+        self._navigate_to_segmentation_loading()
+
     def _navigate_to_segmentation_loading(self) -> None:
         """Navigate to segmentation loading screen."""
         # Clean up config controller
@@ -565,8 +628,9 @@ class ApplicationController(QObject):
 
     def show(self) -> None:
         """Show the main application window."""
-        # Ensure window is properly sized before showing
-        self._widget_stack.show()
+        # Open maximized (fills the screen, keeps the title bar and taskbar); the centred geometry set in
+        # _center_window_on_screen is what "restore down" goes back to
+        self._widget_stack.showMaximized()
         
         # Apply window state to ensure proper display
         self._widget_stack.raise_()
@@ -594,6 +658,7 @@ class ApplicationController(QObject):
             self._widget_stack.removeEventFilter(self)
             
         self._cleanup_image_loading()
+        self._cleanup_frame_selection()
         self._cleanup_segmentation_loading()
         self._cleanup_config_loading()
         self._cleanup_analysis_loading()
