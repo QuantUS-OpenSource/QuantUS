@@ -4600,6 +4600,9 @@ class RoiBandPage(QWidget):
     def show_error(self, message: str) -> None:
         self._error.setText(message)
         self._error.show()
+        # e.g. loading the accepted ROI failed: Accept was turned off for the load, so allow another try
+        self._accept_button.setEnabled(self._intersect is not None and self._roi is not None
+                                       and self._roi.band is not None)
 
 
 # imported after the page classes (E402): search log level; power check area; edge / ring-down

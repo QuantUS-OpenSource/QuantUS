@@ -313,12 +313,13 @@ class CustomParamsWidget(QWidget, BaseViewMixin):
 
     def prefill_from_config(self, cfg: RfAnalysisConfig, source_name: Optional[str] = None) -> None:
         """Fill every field from a loaded config (e.g. a probe preset) so only the values to change need
-        editing. source_name, if given, is shown in a note at the top of the form."""
+        editing. source_name (e.g. "the Clarius C3 preset"), if given, is shown in a note at the top."""
         def hz(v):
             return int(round(float(v)))
-        if cfg.transducer_freq_band is not None:
-            self._transducer_min.setValue(hz(cfg.transducer_freq_band[0]))
-            self._transducer_max.setValue(hz(cfg.transducer_freq_band[1]))
+        band = getattr(cfg, "transducer_freq_band", None)
+        if band is not None:
+            self._transducer_min.setValue(hz(band[0]))
+            self._transducer_max.setValue(hz(band[1]))
         self._analysis_lower.setValue(hz(cfg.analysis_freq_band[0]))
         self._analysis_upper.setValue(hz(cfg.analysis_freq_band[1]))
         self._center_freq.setValue(hz(cfg.center_frequency))
@@ -328,7 +329,9 @@ class CustomParamsWidget(QWidget, BaseViewMixin):
             self._speed_of_sound.setValue(float(cfg.speed_of_sound))
         for combo, spin, units, size in ((self._ax_units, self._ax_win_size, AX_UNITS, cfg.ax_win_size),
                                          (self._lat_units, self._lat_win_size, LAT_UNITS, cfg.lat_win_size)):
-            unit = cfg.ax_win_size_units if combo is self._ax_units else cfg.lat_win_size_units
+            # configs without units (e.g. the Philips 3D preset, older saved configs) are in mm
+            unit = getattr(cfg, "ax_win_size_units" if combo is self._ax_units else "lat_win_size_units",
+                           WIN_SIZE_UNITS_MM)
             idx = combo.findData(unit)
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             spin.setSuffix(units[combo.currentIndex()][2])
@@ -340,7 +343,7 @@ class CustomParamsWidget(QWidget, BaseViewMixin):
             self._cor_win_size.setValue(float(cfg.cor_win_size))
             self._coronal_overlap.setValue(float(cfg.coronal_overlap) * 100)
         if source_name:
-            self._preset_note.setText(f"Starting from the {source_name} preset. Change any value, then Accept.")
+            self._preset_note.setText(f"Starting from {source_name}. Change any value, then Accept.")
             self._preset_note.show()
         else:
             self._preset_note.hide()

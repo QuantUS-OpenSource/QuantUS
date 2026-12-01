@@ -312,6 +312,10 @@ class FrameSelectionPage(QWidget):
         self._refresh()
         self._draw()
 
+    def show_error(self, message: str) -> None:
+        self._frames_error.setText(message)
+        self._frames_error.show()
+
     def _exclude_flagged(self) -> None:
         if self._quality is not None:
             self._set_included(self._included - set(self._quality.flagged))
