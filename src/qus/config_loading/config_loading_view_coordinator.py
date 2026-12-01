@@ -262,8 +262,13 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
 
     def _on_edit_config_requested(self, config_data: RfAnalysisConfig) -> None:
         """Preview "Edit these settings": the controller switches to a Custom config pre-filled with it."""
-        from .views.config_type_selection_widget import preset_label
-        source = preset_label(self._selected_config_type) if self._selected_config_type else None
+        from .views.config_type_selection_widget import LOAD_FROM_FILE, preset_label
+        if self._selected_config_type == LOAD_FROM_FILE:
+            source = "the loaded config file"
+        elif self._selected_config_type:
+            source = f"the {preset_label(self._selected_config_type)} preset"
+        else:
+            source = None
         self._emit_user_action("edit_config_as_custom", {"config": config_data, "source_name": source})
 
     def _on_config_confirmed(self, config_data: RfAnalysisConfig) -> None:

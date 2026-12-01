@@ -115,9 +115,9 @@ class SegmentationLoadingController(BaseController):
         """
         seg_path = load_data.get('seg_path', '')
         seg_loader_kwargs = load_data.get('seg_loader_kwargs', {})
-        if load_data.get('roi_band') is not None:
-            # the band measured on the ROI screen goes to the config step
-            self.model.set_roi_band(load_data['roi_band'], load_data.get('sampling_frequency'))
+        # the band measured on the ROI screen goes to the config step; an ROI without one clears the
+        # previous ROI's band, so it can never reach a preset
+        self.model.set_roi_band(load_data.get('roi_band'), load_data.get('sampling_frequency'))
 
         self.model.load_segmentation(seg_path, seg_loader_kwargs)
 

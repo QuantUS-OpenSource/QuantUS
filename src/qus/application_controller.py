@@ -181,7 +181,10 @@ class ApplicationController(QObject):
         try:
             self._model.set_included_frames(frames)
         except Exception as e:
-            self._on_model_error(f"Could not keep the chosen frames: {e}")
+            message = f"Could not keep the chosen frames: {e}"
+            if self._frame_selection_page is not None:
+                self._frame_selection_page.show_error(message)
+            self._on_model_error(message)
             return
         if self._segmentation_controller:
             self._cleanup_segmentation_loading()
