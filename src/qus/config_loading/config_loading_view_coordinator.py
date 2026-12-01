@@ -16,6 +16,7 @@ from .views.config_file_selection_widget import ConfigFileSelectionWidget
 from .views.custom_params_widget import CustomParamsWidget
 from .views.config_preview_widget import ConfigPreviewWidget
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
+from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA
 
 
 class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
@@ -50,7 +51,9 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self._config_type_widget: Optional[ConfigTypeSelectionWidget] = None
         self._config_file_widget: Optional[ConfigFileSelectionWidget] = None
         self._custom_params_widget: Optional[CustomParamsWidget] = None
+        self._frequency_prefill: dict = {}  # the band measured on the ROI screen, applied to the Custom form
         self._config_preview_widget: Optional[ConfigPreviewWidget] = None
+        self._measured_config_widget = None  # Measured from the Data (src.qus.seg_loading.guided_roi)
         self._input_file_extensions: List[str] = []
         
         # Current state
@@ -73,6 +76,11 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         """
         if self._config_type_widget:
             self._config_type_widget.set_config_loaders(loader_names)
+
+    def set_measured_from_data_available(self, available: bool) -> None:
+        """Whether Measured from the Data can run on this segmentation (a 2D ROI on the RF data)."""
+        if self._config_type_widget:
+            self._config_type_widget.set_measured_from_data_available(available)
 
     # ============================================================================
     # GENERAL WIDGET OPERATIONS - Loading states, errors, etc.
@@ -154,17 +162,48 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self.setCurrentWidget(self._config_file_widget)
         self._config_file_widget.clear_error()
 
-    def show_custom_params(self) -> None:
-        """Show the custom parameters configuration widget."""
+    def show_custom_params(self, prefill: Optional[RfAnalysisConfig] = None, source_name: Optional[str] = None) -> None:
+        """Show the custom parameters configuration widget; prefill (e.g. a probe preset's config) fills
+        every field, otherwise the form keeps its current values."""
         if self._custom_params_widget is None:
             self._custom_params_widget = CustomParamsWidget(self._image_data, self._seg_data)
             
             self._custom_params_widget.params_configured.connect(self._on_custom_params_configured)
             self._custom_params_widget.back_requested.connect(self._on_custom_params_back)
             self.addWidget(self._custom_params_widget)
+            if self._frequency_prefill:
+                self._custom_params_widget.prefill_frequencies(**self._frequency_prefill)
         
+        if prefill is not None:
+            self._selected_config_type = "Custom"     # Back from the preview returns to this form
+            self._custom_params_widget.prefill_from_config(prefill, source_name)
+        else:
+            self._custom_params_widget.hide_preset_note()
         self.setCurrentWidget(self._custom_params_widget)
         self._custom_params_widget.clear_error()
+
+    def show_measured_from_data(self, roi_info) -> None:
+        """Show the Measured from the Data page (multitaper spectra over the ROI); accepting it
+        creates a Custom config. roi_info: load_roi_pkl_info of a Guided ROI, or None (any other
+        2D ROI: the page uses the segmentation's bounding A-lines / depths)."""
+        from src.qus.config_loading.views.spectral_estimation_page import SpectralEstimationPage
+        if self._measured_config_widget is None:
+            self._measured_config_widget = SpectralEstimationPage(self._image_data, roi_info, seg_data=self._seg_data)
+            self._measured_config_widget.params_accepted.connect(self._on_custom_params_configured)
+            self._measured_config_widget.back_requested.connect(self.show_config_type_selection)
+            self.addWidget(self._measured_config_widget)
+        self.setCurrentWidget(self._measured_config_widget)
+
+    def shutdown(self) -> None:
+        """Stop any running Measured from the Data computation (it finishes in the background)."""
+        if self._measured_config_widget is not None:
+            self._measured_config_widget.shutdown()
+
+    def set_frequency_prefill(self, analysis_band=None, center_frequency=None, sampling_frequency=None) -> None:
+        """Frequencies (Hz) to pre-fill the Custom config form with."""
+        given = dict(analysis_band=analysis_band, center_frequency=center_frequency,
+                     sampling_frequency=sampling_frequency)
+        self._frequency_prefill = {k: v for k, v in given.items() if v is not None}
 
     def show_config_preview(self, config_data: RfAnalysisConfig) -> None:
         """
@@ -177,9 +216,15 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
             self._config_preview_widget = ConfigPreviewWidget(self._image_data, self._seg_data)
             self._config_preview_widget.config_confirmed.connect(self._on_config_confirmed)
             self._config_preview_widget.back_requested.connect(self._on_preview_back)
+            self._config_preview_widget.edit_requested.connect(self._on_edit_config_requested)
             self.addWidget(self._config_preview_widget)
         
         self._config_preview_widget.set_config_data(config_data)
+        # "Edit these settings" for presets / loaded files; Custom is edited with Back, and Measured from the
+        # Data carries its spectra (editing would silently drop them)
+        self._config_preview_widget.set_editable(
+            self._selected_config_type not in ("Custom", MEASURED_FROM_DATA)
+            and getattr(config_data, "precomputed_spectra", None) is None)
         self.setCurrentWidget(self._config_preview_widget)
         self._config_preview_widget.clear_error()
 
@@ -215,6 +260,17 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         """
         self._emit_user_action("custom_params_configured", params)
 
+    def _on_edit_config_requested(self, config_data: RfAnalysisConfig) -> None:
+        """Preview "Edit these settings": the controller switches to a Custom config pre-filled with it."""
+        from .views.config_type_selection_widget import LOAD_FROM_FILE, preset_label
+        if self._selected_config_type == LOAD_FROM_FILE:
+            source = "the loaded config file"
+        elif self._selected_config_type:
+            source = f"the {preset_label(self._selected_config_type)} preset"
+        else:
+            source = None
+        self._emit_user_action("edit_config_as_custom", {"config": config_data, "source_name": source})
+
     def _on_config_confirmed(self, config_data: RfAnalysisConfig) -> None:
         """
         Handle config confirmation.
@@ -239,6 +295,8 @@ class ConfigLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         # Go back to config type selection (analysis configuration loading menu)
         if self._selected_config_type == "Custom":
             self.show_custom_params()
+        elif self._selected_config_type == MEASURED_FROM_DATA and self._measured_config_widget is not None:
+            self.setCurrentWidget(self._measured_config_widget)
         else:
             if len(self._input_file_extensions):
                 self.show_file_selection(self._input_file_extensions, self._loading_options, self._default_option_vals)

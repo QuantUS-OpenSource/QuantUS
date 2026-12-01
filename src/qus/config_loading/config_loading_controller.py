@@ -11,6 +11,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from src.qus.mvc.base_controller import BaseController
 from src.qus.config_loading.config_loading_view_coordinator import ConfigLoadingViewCoordinator
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
+from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA
 
 
 
@@ -48,6 +49,13 @@ class ConfigLoadingController(BaseController):
         
         # Setup available config loaders
         self._setup_config_loaders()
+
+        # The band measured on the ROI screen pre-fills the Custom config form
+        band = getattr(model, 'roi_band', None)
+        if band is not None:
+            self._view_coordinator.set_frequency_prefill(
+                analysis_band=[band.f_min, band.f_max], center_frequency=band.f_center,
+                sampling_frequency=getattr(model, 'roi_band_sampling_frequency', None))
         
     def _connect_signals(self) -> None:
         """Connect signals between view coordinator and controller."""
@@ -62,6 +70,12 @@ class ConfigLoadingController(BaseController):
         
         if self._view_coordinator:
             self._view_coordinator.set_config_loaders(loader_names)
+            # Measured from the Data runs on any 2D ROI on the RF grid (a Guided ROI or not)
+            from src.qus.seg_loading.guided_roi.windows import seg_bounding_roi
+            rf = getattr(self._image_data, 'rf_data', None)
+            frame_shape = None if rf is None else (rf.shape[1:] if rf.ndim == 3 else rf.shape)
+            self._view_coordinator.set_measured_from_data_available(
+                frame_shape is not None and seg_bounding_roi(self._seg_data, frame_shape) is not None)
             
     def _on_user_action(self, action_name: str, action_data: Any) -> None:
         """
@@ -79,6 +93,8 @@ class ConfigLoadingController(BaseController):
             self._handle_custom_params_configuration(action_data)
         elif action_name == "config_confirmed":
             self._handle_config_confirmation(action_data)
+        elif action_name == "edit_config_as_custom":
+            self._handle_edit_config_as_custom(action_data)
         else:
             # Forward unknown actions to application controller
             self.user_action.emit(action_name, action_data)
@@ -125,6 +141,12 @@ class ConfigLoadingController(BaseController):
             if config_type == "Custom":
                 # For custom option: go to custom analysis menu
                 self._view_coordinator.show_custom_params()
+            elif config_type == MEASURED_FROM_DATA:
+                # multitaper spectra over the Guided ROI -> Custom config (src.qus.seg_loading.guided_roi)
+                from engines.qus.quantus.seg_loading.correlation_length.roi import load_roi_pkl_info
+                seg_path = getattr(self._model, 'seg_path', None)
+                self._view_coordinator.show_measured_from_data(
+                    load_roi_pkl_info(seg_path) if seg_path else None)
             else:
                 file_extensions = self._model.get_config_file_extensions()
                 loading_options, default_vals = self._model.get_config_loading_options()
@@ -170,6 +192,12 @@ class ConfigLoadingController(BaseController):
         self._model.config_loaded.connect(self._on_config_loaded)
         self._model.error_occurred.connect(self._on_config_error)
             
+    def _handle_edit_config_as_custom(self, data: dict) -> None:
+        """Preview "Edit these settings": switch to the Custom config, its form filled from the shown config."""
+        if self._model.set_config_type("Custom"):
+            self._selected_config_type = "Custom"
+            self._view_coordinator.show_custom_params(prefill=data["config"], source_name=data.get("source_name"))
+
     def _load_config_for_preview(self) -> None:
         """
         Load configuration for Philips and Clarius options and show preview directly.
@@ -242,4 +270,6 @@ class ConfigLoadingController(BaseController):
         
     def cleanup(self) -> None:
         """Clean up resources."""
-        self.model.cleanup() 
+        if self._view_coordinator:
+            self._view_coordinator.shutdown()   # disconnect a running Measured from the Data computation
+        self.model.cleanup()
