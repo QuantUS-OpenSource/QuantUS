@@ -335,9 +335,10 @@ class ConfigPreviewWidget(QWidget, BaseViewMixin):
         note.setText(f"Power spectra ({method}, {n_frames} frame{'s' if n_frames != 1 else ''}) are passed to the "
                      "analysis (not recomputed).")
         note.setToolTip(f"Computed in Measured from the Data: the analysis uses their windows ({n_ax} x {n_lat} grid, "
-                        "built with the window sizes and overlaps above) and their spectra.\nWith attenuation or BSC "
-                        "(transmission compensation) selected, the analysis instead builds its own windows from these "
-                        "settings and computes the spectra itself, as before.")
+                        "built with the window sizes and overlaps above) and their spectra. Attenuation builds its "
+                        "depth sub-windows inside each of these windows.\nWith BSC (transmission compensation) "
+                        "selected, the analysis instead builds its own windows from these settings and computes the "
+                        "spectra itself.")
         note.show()
 
     def _select_dest_folder(self) -> None:

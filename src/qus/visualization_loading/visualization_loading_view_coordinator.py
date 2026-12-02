@@ -104,7 +104,8 @@ class VisualizationLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self.setCurrentWidget(self._visualization_function_widget)
         self._visualization_function_widget.clear_error()
 
-    def show_visualization_previews(self, visualization_folder: str, summary_data=None) -> None:
+    def show_visualization_previews(self, visualization_folder: str, summary_data=None, produced=None,
+                                    visualization_obj=None) -> None:
         """
         Show the visualization previews widget.
         Args:
@@ -119,7 +120,9 @@ class VisualizationLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self.setCurrentWidget(self._visualization_preview_widget)
         self._visualization_preview_widget.clear_error()
 
-        self._visualization_preview_widget.set_visualization_folder(visualization_folder)
+        self._visualization_preview_widget.numerical_data = summary_data or {}
+        self._visualization_preview_widget.set_visualization_obj(visualization_obj)
+        self._visualization_preview_widget.set_visualization_folder(visualization_folder, produced)
         self.setCurrentWidget(self._visualization_preview_widget)
         self._visualization_preview_widget.clear_error()
 
@@ -128,8 +131,8 @@ class VisualizationLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
     # ============================================================================
 
     def _on_visualization_preview_back(self) -> None:
-        """Handle back navigation from visualization preview."""
-        self.show_function_selection(self._visualization_function_widget._available_functions if self._visualization_function_widget else [])
+        """Back from the previews: to the analysis step (the previews follow the analysis directly)."""
+        self.back_requested.emit()
 
     def _on_functions_selected(self, selected_func_names: Dict[str, Any]) -> None:
         """

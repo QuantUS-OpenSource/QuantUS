@@ -32,6 +32,16 @@ from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
 # __init__, whose controller imports this module -> circular import at start-up)
 
 
+# analysis functions not offered in the GUI (still available to CLI / YAML configs):
+#   lizzi_feleppa fits a line to the normalised power spectrum; slope, intercept and MBF are to come from a line fit
+#   to the backscatter coefficient instead
+#   central_freq_shift: a per-window centre-frequency shift is not a tissue property by itself (attenuation needs its
+#   change with depth); hidden until it is clear what the map should show
+#   window_mean / window_median: generic summaries of another method's output, set by source_func / source_attr,
+#   which have no defaults (the GUI cannot set them); the descriptive-statistics export covers the same
+HIDDEN_ANALYSIS_FUNCS = {"lizzi_feleppa", "central_freq_shift", "window_mean", "window_median"}
+
+
 class ScanLoadingWorker(QThread):
     """Worker thread for time-consuming scan loading operations."""
     finished = pyqtSignal(UltrasoundRfImage)
@@ -48,6 +58,7 @@ class ScanLoadingWorker(QThread):
     def run(self):
         """Execute the scan loading in background thread."""
         try:
+            # a reference that differs from the sample is loaded (warnings); the analysis step asks the user
             image_data = scan_loading_step(
                 self.scan_type, 
                 self.image_path, 
@@ -433,10 +444,9 @@ class ApplicationModel(BaseModel):
             return []
         
         try:
-            compatible_funcs = get_compatible_funcs(
-                visualization_type,
-                self._analysis_data.function_names
-            )
+            # the methods that ran, dependencies included (e.g. compute_power_spectra for the spectra plot)
+            ran = list(getattr(self._analysis_data, "ordered_func_names", None) or self._analysis_data.function_names)
+            compatible_funcs = get_compatible_funcs(visualization_type, ran)
             return compatible_funcs
         except Exception as e:
             self._emit_error(f"Error getting compatible visualization functions: {e}")
@@ -989,6 +999,8 @@ class ApplicationModel(BaseModel):
         funcs = self._analysis_functions.get(analysis_type, {})
         out = {}
         for func_name, func_info in funcs.items():
+            if func_name in HIDDEN_ANALYSIS_FUNCS:
+                continue
             if spatial_dims not in getattr(func_info, 'supported_spatial_dims', []):
                 continue
             out[func_name] = func_info
@@ -1189,6 +1201,8 @@ class ApplicationModel(BaseModel):
                 continue
 
             method_arr = [getattr(window.results, method_name) for window in self._analysis_data.windows if hasattr(window.results, method_name)]
-            summary[f"Av. {method_name.upper()}"] = np.mean(np.array(method_arr))
+            # keyed by parameter (the preview shows plain-English names); NaN windows (not computed there) left out
+            vals = np.asarray(method_arr, dtype=float)
+            summary[method_name] = float(np.nanmean(vals)) if np.isfinite(vals).any() else float("nan")
 
         return summary

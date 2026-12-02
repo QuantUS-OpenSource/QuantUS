@@ -12,6 +12,7 @@ from src.qus.mvc.base_controller import BaseController
 from src.qus.analysis_loading.analysis_loading_view_coordinator import AnalysisLoadingViewCoordinator
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
 from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
+from engines.qus.quantus.analysis.paramap.precomputed import precomputed_of
 
 
 class AnalysisLoadingController(BaseController):
@@ -73,8 +74,10 @@ class AnalysisLoadingController(BaseController):
                 # Get available functions for Paramap analysis
                 available_functions = self._model.get_analysis_functions(
                     paramap_type, self._image_data.spatial_dims)
-                # Skip analysis type selection and go directly to function selection
-                self._view_coordinator.show_function_selection(available_functions)
+                # Skip analysis type selection: the setup page (measurement cards + settings) directly
+                self._view_coordinator.show_analysis_setup(
+                    available_functions,
+                    lambda funcs: self._model.get_required_params(paramap_type, list(funcs)))
             else:
                 self._view_coordinator.show_error("Failed to set Paramap analysis type")
         else:
@@ -89,7 +92,11 @@ class AnalysisLoadingController(BaseController):
             action_data: Data associated with the action
         """
         
-        if action_name == "analysis_functions_selected":
+        if action_name == "analysis_setup_run":
+            funcs, params = action_data
+            self._selected_functions = list(funcs)
+            self._handle_analysis_execution(params)
+        elif action_name == "analysis_functions_selected":
             self._handle_analysis_functions_selection(action_data)
         elif action_name == "analysis_execution_started":
             self._handle_analysis_execution(action_data)
@@ -174,6 +181,8 @@ class AnalysisLoadingController(BaseController):
         # Handle analysis execution start
         if self._analysis_running:
             return
+        if not self._confirm_reference():
+            return
         
         # Disconnect any existing signal connections to avoid duplicates
         try:
@@ -201,6 +210,18 @@ class AnalysisLoadingController(BaseController):
         self._model.analysis_completed.connect(self._on_analysis_completed)
         self._model.error_occurred.connect(self._on_analysis_error)
         
+    def _confirm_reference(self) -> bool:
+        """Reference check before the analysis: when the reference differs from the sample
+        (image_data.reference_mismatches), ask whether to continue -- every time, unless the config came from
+        Measured from the Data, whose Sample vs Reference table (and trim, if the sizes differ) already covered it."""
+        mismatches = list(getattr(self._image_data, "reference_mismatches", None) or [])
+        if not mismatches or precomputed_of(self._config_data) is not None:
+            return True
+        from src.qus.image_loading.views.reference_check_dialog import ReferenceCheckDialog
+        dialog = ReferenceCheckDialog(mismatches, getattr(self._image_data, "scan_name", ""),
+                                      getattr(self._image_data, "phantom_name", ""), self._view_coordinator)
+        return dialog.exec() == ReferenceCheckDialog.DialogCode.Accepted
+
     def _on_back_requested(self) -> None:
         """Handle back navigation request."""
         self.back_requested.emit()

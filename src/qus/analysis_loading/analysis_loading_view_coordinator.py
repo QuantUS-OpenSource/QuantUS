@@ -120,6 +120,21 @@ class AnalysisLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self.setCurrentWidget(self._function_selection_widget)
         self._function_selection_widget.clear_error()
 
+    def show_analysis_setup(self, available_functions: Dict, required_params) -> None:
+        """Show the analysis setup page (measurement cards + settings panel; replaces the function list and the
+        separate parameters page). required_params(functions) -> {function: {setting: default}}."""
+        from .views.analysis_setup_page import AnalysisSetupPage
+        if getattr(self, "_setup_page", None) is None:
+            self._setup_page = AnalysisSetupPage(self._image_data, self._config_data, available_functions,
+                                                 required_params)
+            self._setup_page.run_requested.connect(
+                lambda funcs, params: self._emit_user_action("analysis_setup_run", (list(funcs), dict(params))))
+            self._setup_page.back_requested.connect(self._on_function_selection_back)
+            self._setup_page.close_requested.connect(self.close_requested.emit)
+            self.addWidget(self._setup_page)
+        self.setCurrentWidget(self._setup_page)
+        self._setup_page.clear_error()
+
     def show_params_configuration(self, required_params: Dict[str, Dict[str, str]], selected_functions: List[str]) -> None:
         """
         Show the analysis parameters configuration widget.

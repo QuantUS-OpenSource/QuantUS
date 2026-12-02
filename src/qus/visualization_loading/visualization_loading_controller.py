@@ -14,6 +14,20 @@ from engines.qus.quantus.data_objs.visualizations import ParamapDrawingBase
 from .visualization_loading_view_coordinator import VisualizationLoadingViewCoordinator
 
 
+def default_results_folder():
+    """Internal folder the visualizations are written to (copied elsewhere from the preview page)."""
+    return Path(__file__).resolve().parents[2] / "Visualization_Results"     # src/Visualization_Results
+
+
+def clear_internal_folder(folder) -> None:
+    """Remove the previous run's files from the internal results folder (only that folder, never a user's)."""
+    import shutil
+    folder = Path(folder)
+    if folder.resolve() == default_results_folder().resolve() and folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True, exist_ok=True)
+
+
 class VisualizationLoadingController(QObject):
     """Controller for visualization loading functionality."""
     
@@ -57,8 +71,13 @@ class VisualizationLoadingController(QObject):
         self._selected_visualization_type = "paramap"
         self.get_widget()  # Ensure view coordinator is created
 
-        available_func_names = self._model.get_compatible_visualization_funcs(self._selected_visualization_type)
-        self._view_coordinator.show_function_selection(available_func_names)
+        # no visualization-function page: parametric maps plus every other compatible plot, written to the internal
+        # results folder (the preview page saves copies wherever the user chooses)
+        available = list(self._model.get_compatible_visualization_funcs(self._selected_visualization_type) or [])
+        funcs = ["paramaps"] + [f for f in available if f != "paramaps"]
+        folder = default_results_folder()
+        clear_internal_folder(folder)
+        self._handle_analysis_functions_selection({"functions": funcs, "dest_folder": str(folder)})
     
     def get_selected_visualization_functions(self):
         """Get selected visualization functions"""
@@ -121,6 +140,13 @@ class VisualizationLoadingController(QObject):
         self._visualization_kwargs['paramap_folder_path'] = self._visualization_folder
         self._visualization_kwargs['hide_all_visualizations'] = False # always output, even if just to internal folder
 
+        folder = Path(self._visualization_folder)
+
+        def listing():   # image -> (size, mtime): a file new or rewritten by this run differs
+            if not folder.is_dir():
+                return {}
+            return {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in folder.glob("*.png")}
+        before = listing()
         self._visualization_obj = self._model.execute_visualization(
             self._selected_visualization_type,
             self._analysis_data,
@@ -130,4 +156,8 @@ class VisualizationLoadingController(QObject):
         
         summary_data = self._model.get_numerical_summary()
 
-        self._view_coordinator.show_visualization_previews(self._visualization_folder, summary_data)
+        # only this run's images (the folder can hold earlier runs' too): new or rewritten since before the run
+        produced = sorted(Path(name).stem for name, sig in listing().items()
+                          if not name.endswith("_legend.png") and before.get(name) != sig)
+        self._view_coordinator.show_visualization_previews(self._visualization_folder, summary_data, produced,
+                                                           self._visualization_obj)
