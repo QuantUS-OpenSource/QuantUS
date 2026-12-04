@@ -25,11 +25,14 @@ from matplotlib.widgets import RectangleSelector
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
-    QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from engines.qus.quantus.image_loading.frame_selection import roi_frames_to_cine, roi_frames_to_positions
+from engines.qus.quantus.image_loading.rf_bandpass import (
+    RfBandpass, apply_rf_bandpass, bandpass_rf, unfiltered_phantom_frames, unfiltered_rf,
+)
 from engines.qus.quantus.seg_loading.correlation_length.correlation import positions_from_image
 from engines.qus.quantus.seg_loading.correlation_length.roi import (
     frame_rf_mask_keys, rf_spline_keys, roi_spline_for_pkl, save_roi_pkl, sc_affine, sector_roi_from_box, shape_roi,
@@ -233,8 +236,8 @@ class ManualRoiPage(QWidget):
         super().__init__(parent)
         self._image = image_data
         self._load = load
-        self._rf = np.asarray(image_data.rf_data)
-        self._n = self._rf.shape[0] if self._rf.ndim == 3 else 1
+        self._rf = np.asarray(unfiltered_rf(image_data)[0])   # as loaded (the band-pass is applied on Accept)
+        self._n =self._rf.shape[0] if self._rf.ndim == 3 else 1
         self._axial, self._lateral = positions_from_image(image_data, *self._rf.shape[-2:])
         self._map = _PixelMap(image_data, self._axial, self._lateral)
         self._curved = is_curvilinear(image_data)
@@ -257,6 +260,8 @@ class ManualRoiPage(QWidget):
         self._changed = False
         self._asked_file = False
         self._win, self._win_error = None, None    # analysis-size window (correlation lengths), computed below
+        self._display_bp: Optional[RfBandpass] = None   # band-pass of the B-mode / vessel outlines shown
+        self._bp_gen = 0                           # bumped when it changes (drops vessel maps of the previous one)
         self.setStyleSheet(SLIDER_STYLE)      # every slider on the screen in the GUI's purple (as Guided ROI)
         self._build_ui()
         self._set_frame(0)
@@ -299,8 +304,11 @@ class ManualRoiPage(QWidget):
         ves.body.addWidget(self._vessel_slider)
         self._vessel_slider.valueChanged.connect(lambda _v: self._update_vessels())
 
+        # RF BAND-PASS FILTER (closed): suppress out-of-band energy (e.g. coverslip reverberation) before analysis
+        self._build_bandpass_section(side)
+
         # SPECTRUM (closed): how the ROI-average spectra are estimated
-        spec_sec = CollapsibleSection("Spectrum", "How the ROI-average spectra on the right are estimated")
+        spec_sec =CollapsibleSection("Spectrum", "How the ROI-average spectra on the right are estimated")
         side.addWidget(spec_sec)
         form = QFormLayout()
         self._method = QComboBox()
@@ -440,6 +448,102 @@ class ManualRoiPage(QWidget):
         self._canvas.mpl_connect("resize_event", lambda _e: self._match_heights())
         self._on_tool("box")
 
+    def _build_bandpass_section(self, side) -> None:
+        current = getattr(self._image, "rf_bandpass", None)
+        fs = float(getattr(self._image, "sampling_frequency", 0) or 0) / 1e6
+        nyquist = fs / 2 if fs > 0 else 100.0
+        sec = CollapsibleSection("RF band-pass filter", "Butterworth band-pass on the RF before the spectra and the "
+                                                        "analysis (e.g. to suppress coverslip artifacts)",
+                                 opened=current is not None)
+        side.addWidget(sec)
+        self._bp_on = QCheckBox("Butterworth band-pass on the RF")
+        self._bp_on.setToolTip("Filter every beam line of the RF (zero-phase: forward and backward, no depth shift) "
+                               "before the ROI spectra here, Measured from the Data and the analysis. Applied when "
+                               "you accept the ROI and saved in the ROI file.")
+        sec.body.addWidget(self._bp_on)
+        form = QFormLayout()
+        self._bp_low, self._bp_high = QDoubleSpinBox(), QDoubleSpinBox()
+        for sb, value, tip in ((self._bp_low, 5.0, "Lower cut-off, MHz (-6 dB after the forward and backward passes)"),
+                               (self._bp_high, min(30.0, round(0.9 * nyquist, 1)),
+                                "Upper cut-off, MHz (-6 dB after the forward and backward passes); below Nyquist "
+                                f"({nyquist:.1f} MHz)")):
+            sb.setRange(0.1, max(0.2, nyquist - 0.1))
+            sb.setDecimals(1)
+            sb.setSingleStep(0.5)
+            sb.setSuffix(" MHz")
+            sb.setKeyboardTracking(False)
+            sb.setValue(value)
+            sb.setToolTip(tip)
+        self._bp_order = QSpinBox()
+        self._bp_order.setRange(1, 10)
+        self._bp_order.setValue(4)
+        self._bp_order.setToolTip("Butterworth order (per pass; run forward and backward, so the roll-off is "
+                                  "twice as steep). Higher = sharper edges, more ringing.")
+        form.addRow("Low:", self._bp_low)
+        form.addRow("High:", self._bp_high)
+        form.addRow("Order:", self._bp_order)
+        sec.body.addLayout(form)
+        self._bp_ref = QCheckBox("Also filter the reference (recommended)")
+        self._bp_ref.setChecked(True)
+        self._bp_ref.setToolTip("Filter the reference phantom RF with the same filter, so the filter cancels in the "
+                                "sample / reference spectral ratio. Filtering the sample only biases attenuation "
+                                "and backscatter near the cut-offs.")
+        sec.body.addWidget(self._bp_ref)
+        sec.body.addWidget(hint("The B-mode, vessel outlines and ROI Spectra show the filtered RF (dashed line: the "
+                                "filter response). Energy inside the pass band is not removed."))
+        self._bp_box = results_box()
+        sec.body.addWidget(self._bp_box)
+        if current is not None:
+            self._set_bandpass_controls(current)
+        for w in (self._bp_on, self._bp_ref):
+            w.toggled.connect(lambda _v: self._on_bandpass_changed())
+        for w in (self._bp_low, self._bp_high, self._bp_order):
+            w.valueChanged.connect(lambda _v: self._on_bandpass_changed())
+        self._on_bandpass_changed(schedule=False)
+
+    def _set_bandpass_controls(self, bp: Optional[RfBandpass]) -> None:
+        widgets = (self._bp_on, self._bp_low, self._bp_high, self._bp_order, self._bp_ref)
+        for w in widgets:
+            w.blockSignals(True)
+        self._bp_on.setChecked(bp is not None)
+        if bp is not None:
+            self._bp_low.setValue(bp.low_mhz)
+            self._bp_high.setValue(bp.high_mhz)
+            self._bp_order.setValue(bp.order)
+            self._bp_ref.setChecked(bp.reference)
+        for w in widgets:
+            w.blockSignals(False)
+        self._on_bandpass_changed()
+
+    def _bandpass(self) -> Optional[RfBandpass]:
+        """The band-pass set on the screen (None: off). Raises ValueError for invalid cut-offs."""
+        if not self._bp_on.isChecked():
+            return None
+        bp = RfBandpass(self._bp_low.value(), self._bp_high.value(), self._bp_order.value(), self._bp_ref.isChecked())
+        bp.sos(float(getattr(self._image, "sampling_frequency", 0) or 0) / 1e6)     # validate
+        return bp
+
+    def _on_bandpass_changed(self, schedule: bool = True) -> None:
+        on = self._bp_on.isChecked()
+        for w in (self._bp_low, self._bp_high, self._bp_order, self._bp_ref):
+            w.setEnabled(on)
+        try:
+            bp = self._bandpass()
+            self._bp_box.setText(f"<span style='color:{MUTED}'>{bp.describe()}</span>" if bp else
+                                 f"<span style='color:{MUTED}'>Off: the RF is used as loaded.</span>")
+        except ValueError as e:
+            self._bp_box.setText(f"<span style='color:{UNUSABLE}'>{e}</span>")
+        bp = self._preview_bandpass()
+        if bp != self._display_bp:                         # the B-mode and vessel outlines follow the filter
+            self._display_bp, self._bp_gen = bp, self._bp_gen + 1
+            self._bmodes.clear()
+            self._vessel_maps.clear()
+            if hasattr(self, "_mesh"):
+                self._mesh.set_array(self._bmode(self._frame))
+                self._update_vessels()
+        if schedule:
+            self._schedule_spectrum()
+
     def _build_display_row(self) -> QWidget:
         """Above the B-mode (display only, as Guided ROI): brightness / contrast, Reset, vessel outlines."""
         row = QWidget()
@@ -574,9 +678,16 @@ class ManualRoiPage(QWidget):
     def _bmode(self, f: int) -> np.ndarray:
         """B-mode (dB) of frame f on the beam-line grid, decimated for drawing (as Guided ROI); cached."""
         if f not in self._bmodes:
-            rf = self._rf[f] if self._rf.ndim == 3 else self._rf
-            self._bmodes[f] = bmode_db(rf)[::self._d]
+            self._bmodes[f] = bmode_db(self._display_rf(f))[::self._d]
         return self._bmodes[f]
+
+    def _display_rf(self, f: int, bp: Optional[RfBandpass] = "shown") -> np.ndarray:
+        """RF of frame f as shown: band-passed with the filter set on the screen (the B-mode, vessel outlines)."""
+        bp = self._display_bp if bp == "shown" else bp
+        rf = self._rf[f] if self._rf.ndim == 3 else self._rf
+        if bp is None:
+            return rf
+        return bandpass_rf(rf, bp.sos(float(getattr(self._image, "sampling_frequency", 0) or 0) / 1e6))
 
     def _build_plot(self) -> None:
         self._fig.clear()
@@ -833,8 +944,7 @@ class ManualRoiPage(QWidget):
     def _start_vessel_map(self) -> None:
         if self._vessel_worker is not None and self._vessel_worker.isRunning():
             return                                          # _on_vessels starts the one for the new frame
-        frame = self._frame
-        rf = self._rf[frame] if self._rf.ndim == 3 else self._rf
+        frame, bp, gen = self._frame, self._display_bp, self._bp_gen
         axial, lateral = self._axial, self._lateral
         if not hasattr(self, "_speckle_mm"):
             from src.qus.seg_loading.guided_roi.views.roi_band_page import reference_speckle_mm
@@ -843,7 +953,8 @@ class ManualRoiPage(QWidget):
 
         def build():
             from src.qus.seg_loading.guided_roi.bmode_mask import DarkVesselMap
-            return frame, DarkVesselMap(bmode_db(rf), axial, lateral, speckle_mm=speckle)
+            rf = self._display_rf(frame, bp)               # band-passed as the B-mode shown
+            return frame, DarkVesselMap(bmode_db(rf), axial, lateral, speckle_mm=speckle), gen
 
         self._vessel_worker = Worker(build, self)
         self._vessel_worker.done.connect(self._on_vessels)
@@ -851,7 +962,10 @@ class ManualRoiPage(QWidget):
         self._vessel_worker.start()
 
     def _on_vessels(self, result) -> None:
-        frame, vm = result
+        frame, vm = result[:2]
+        if len(result) > 2 and result[2] != self._bp_gen:   # built for a band-pass no longer shown
+            self._update_vessels()                          # (starts the one for the filter shown)
+            return
         self._vessel_maps[frame] = vm
         while len(self._vessel_maps) > 12:                  # keep the last few frames
             self._vessel_maps.pop(next(iter(self._vessel_maps)))
@@ -950,13 +1064,35 @@ class ManualRoiPage(QWidget):
         block = self._rf_block(roi)
         if block is None:
             return None
+        bp = self._preview_bandpass()
         if self._win is not None:
             w = self._win
-            return (self._frame, ("tiles", (self._tiles(roi), w["n_ax"], w["n_lines"])), self._method.currentData())
+            return (self._frame, ("tiles", (self._tiles(roi), w["n_ax"], w["n_lines"])), self._method.currentData(),
+                    bp)
         if self._win_error is None:
             return ("waiting",)                        # window size still being computed
         segs = self._segments(roi)
-        return (self._frame, ("box", block) if segs is None else ("segments", segs), self._method.currentData())
+        return (self._frame, ("box", block) if segs is None else ("segments", segs), self._method.currentData(), bp)
+
+    def _preview_bandpass(self) -> Optional[RfBandpass]:
+        """The band-pass for the spectra preview (None: off or invalid; the filter section shows the error)."""
+        if not hasattr(self, "_bp_on"):
+            return None
+        try:
+            return self._bandpass()
+        except ValueError:
+            return None
+
+    def _filtered_reference(self, bp: Optional[RfBandpass], fs_mhz: float) -> np.ndarray:
+        """Reference frames for the preview, band-passed as on Accept (cached per filter; runs in the worker)."""
+        ref = self._reference_frames()
+        if bp is None or not bp.reference:
+            return ref
+        cache = self.__dict__.setdefault("_ref_filtered", {})
+        if bp not in cache:
+            cache.clear()
+            cache[bp] = bandpass_rf(ref, bp.sos(fs_mhz))
+        return cache[bp]
 
     def _schedule_spectrum(self) -> None:
         """Recompute the ROI spectra shortly after the ROI / frame / method stops changing."""
@@ -986,24 +1122,31 @@ class ManualRoiPage(QWidget):
         if key[0] == "waiting":
             self._spec_box.setText(f"<span style='color:{MUTED}'>Computing window sizes...</span>")
             return
-        frame, (kind, region), method = key
-        rf = np.asarray(self._image.rf_data)
-        smp = rf[frame] if rf.ndim == 3 else rf
-        ref = self._reference_frames()
+        frame, (kind, region), method, bp = key
+        rf = self._rf                                      # as loaded; the band-pass (if on) is applied below
+        raw = rf[frame] if rf.ndim == 3 else rf
         fs = float(getattr(self._image, "sampling_frequency", 0) or 0) / 1e6
         from src.qus.seg_loading.guided_roi.probe import known_spectral_nulls
         avoid = known_spectral_nulls(self._image)
         self._spec_box.setText(f"<span style='color:{MUTED}'>Computing the ROI spectra...</span>")
+
+        def inputs():                                      # (worker thread) whole beam lines filtered, then the ROI
+            smp = raw if bp is None else bandpass_rf(raw, bp.sos(fs))
+            return smp, self._filtered_reference(bp, fs)
+
+        passband = None if bp is None else {**bp.as_dict(), "fs_mhz": fs}   # band edges: corrected, inside it
         if kind == "tiles":
             tiles, n_ax, n_lines = region
-            run = lambda: quick_spectra_tiles(smp, ref, tiles, n_ax, n_lines, fs, method, avoid_freq=avoid)
+            run = lambda: quick_spectra_tiles(*inputs(), tiles, n_ax, n_lines, fs, method, avoid_freq=avoid,
+                                              passband=passband)
         else:
             if kind == "box":
                 (rows, lines), segs = region, None
             else:
                 rows = lines = None
                 segs = region
-            run = lambda: quick_spectra(smp, ref, rows, lines, fs, method, avoid_freq=avoid, segments=segs)
+            run = lambda: quick_spectra(*inputs(), rows, lines, fs, method, avoid_freq=avoid, segments=segs,
+                                        passband=passband)
         self._spec_worker = Worker(run, self)
         self._spec_worker.done.connect(lambda res, k=key: self._on_spectrum(k, res))
         self._spec_worker.failed.connect(lambda e, k=key: self._on_spectrum(k, None, e))
@@ -1011,8 +1154,7 @@ class ManualRoiPage(QWidget):
 
     def _reference_frames(self) -> np.ndarray:
         if getattr(self, "_ref_frames", None) is None:
-            get = getattr(self._image, "get_phantom_frames", None)
-            self._ref_frames = np.asarray(get() if get is not None else self._image.phantom_rf_data)
+            self._ref_frames = unfiltered_phantom_frames(self._image)   # as loaded (band-pass applied per filter)
         return self._ref_frames
 
     def _on_spectrum(self, key, res, error=None) -> None:
@@ -1048,6 +1190,11 @@ class ManualRoiPage(QWidget):
         ax.set_xlim(0, min(f[-1], 1.5 * max(edges)) if edges else f[-1])
         floors = [v for v in q.noise_floors_db if np.isfinite(v)]
         ax.set_ylim(min(floors + list(q.thresholds_db)) - 12, 3)
+        bp = self._spec_key[3] if getattr(self, "_spec_key", None) and len(self._spec_key) > 3 else None
+        if bp is not None:                                 # the filter's response (0 dB = passband)
+            fs = float(getattr(self._image, "sampling_frequency", 0) or 0) / 1e6
+            ax.plot(f, bp.response_db(f, fs), color="white", linestyle="--", linewidth=1.0, alpha=0.8,
+                    label=f"Band-pass {bp.low_mhz:g}–{bp.high_mhz:g} MHz" + ("" if bp.reference else " (sample)"))
         self._style_spectrum_axes("ROI Spectra", TEXT if q.valid else UNUSABLE)
         style_legend(ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8, borderaxespad=0.0))
         (sl, sh), (rl, rh) = q.sample_edges, q.reference_edges
@@ -1456,6 +1603,11 @@ class ManualRoiPage(QWidget):
         self._rois = {f: r for f, r in rois.items() if 0 <= f < self._n and not _same(r, base)}
         self._left_out = {f for f in left_out if 0 <= f < self._n}
         self._loaded_path, self._changed = path, False
+        try:                                              # the file's RF band-pass (set on the screen)
+            self._loaded_bandpass = RfBandpass.from_dict(info.get("RF Bandpass"))
+        except (KeyError, TypeError, ValueError):
+            self._loaded_bandpass = None
+        self._set_bandpass_controls(self._loaded_bandpass)
         self._draft = []
         self._error.hide()
         if self._load:
@@ -1470,11 +1622,18 @@ class ManualRoiPage(QWidget):
         if not frames:
             self._show_error("Draw an ROI first." if not self._load else "Open an ROI file or draw an ROI first.")
             return
+        try:
+            bp = self._bandpass()
+        except ValueError as e:
+            self._show_error(f"RF band-pass filter: {e}")
+            return
         band = self._roi_band()
         extra = {"roi_band": band,
                  "sampling_frequency": float(getattr(self._image, "sampling_frequency", 0) or 0)} if band else {}
-        if self._loaded_path is not None and not self._changed:   # loaded and unchanged: use the file itself
-            self.roi_accepted.emit({"seg_path": str(self._loaded_path), "seg_loader_kwargs": {}, **extra})
+        if (self._loaded_path is not None and not self._changed     # loaded and unchanged: use the file itself
+                and bp == getattr(self, "_loaded_bandpass", None)):
+            if self._apply_bandpass(bp):
+                self.roi_accepted.emit({"seg_path": str(self._loaded_path), "seg_loader_kwargs": {}, **extra})
             return
         main = self._frame if self._frame in frames else frames[0]
         main_roi = self._roi_for(main)
@@ -1484,7 +1643,8 @@ class ManualRoiPage(QWidget):
         info = {"Frame": int(main), "Frames": frames, "Number of Frames": self._n, "Frames Left Out": left_out,
                 "Source": "QuantUS manual ROI" + (f" ({self._box_name.lower()})" if all_boxes else "")
                           + (f", changed from {self._loaded_path.name}" if self._loaded_path is not None else ""),
-                "Created": datetime.now().isoformat(timespec="seconds")}
+                "Created": datetime.now().isoformat(timespec="seconds"),
+                "RF Bandpass": bp.as_dict() if bp is not None else None}
         info.update({"Vessel Dark Threshold dB": self._vessel_db(),          # (outlines: display only)
                      "Possible Vessel Share of ROI": self._vessel_share(main_roi) if main == self._frame else None})
         if band is not None:                              # the quick spectrum check's band (frame shown)
@@ -1528,7 +1688,21 @@ class ManualRoiPage(QWidget):
             self._show_error(f"Could not save the ROI: {e}")
             return
         self._error.hide()
-        self.roi_accepted.emit({"seg_path": str(path), "seg_loader_kwargs": {}, **extra})
+        if self._apply_bandpass(bp):
+            self.roi_accepted.emit({"seg_path": str(path), "seg_loader_kwargs": {}, **extra})
+
+    def _apply_bandpass(self, bp: Optional[RfBandpass]) -> bool:
+        """Band-pass the image's RF (sample and, if chosen, reference) for the next steps; None: the RF as loaded."""
+        from PyQt6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            apply_rf_bandpass(self._image, bp)
+        except Exception as e:
+            self._show_error(f"Could not band-pass filter the RF: {e}")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+        return True
 
     # ------------------------------------------------------------------ view interface (coordinator)
     def _show_error(self, text: str) -> None:

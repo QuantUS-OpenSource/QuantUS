@@ -3,6 +3,7 @@ Base Controller class for MVC architecture
 """
 
 from typing import Any, Optional
+from PyQt6 import sip
 from PyQt6.QtCore import QObject, pyqtSlot
 
 from .base_model import BaseModel
@@ -30,6 +31,23 @@ class BaseController(QObject):
         # Connect view signals to controller slots
         self._view.user_action.connect(self._on_user_action)
         self._view.close_requested.connect(self._on_close_requested)
+
+        # The model is shared by every page and outlives this controller's view: once the view is
+        # destroyed, stop listening to the model, or the next loading/error signal reaches a deleted widget.
+        self._view.destroyed.connect(self.detach_from_model)
+
+    def detach_from_model(self) -> None:
+        """Disconnect this controller from the shared model's loading/error signals."""
+        for signal, slot in ((self._model.error_occurred, self._on_model_error),
+                             (self._model.loading_started, self._on_loading_started),
+                             (self._model.loading_finished, self._on_loading_finished)):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass  # already disconnected
+
+    def _view_alive(self) -> bool:
+        return self._view is not None and not sip.isdeleted(self._view)
 
     @property
     def model(self) -> BaseModel:
@@ -59,17 +77,20 @@ class BaseController(QObject):
         Args:
             error_message: Error message from the model
         """
-        self._view.show_error(error_message)
+        if self._view_alive():
+            self._view.show_error(error_message)
 
     @pyqtSlot()
     def _on_loading_started(self) -> None:
         """Handle start of loading operation."""
-        self._view.show_loading()
-    
+        if self._view_alive():
+            self._view.show_loading()
+
     @pyqtSlot()
     def _on_loading_finished(self) -> None:
         """Handle completion of loading operation."""
-        self._view.hide_loading()
+        if self._view_alive():
+            self._view.hide_loading()
     
     @pyqtSlot(str, object)
     def _on_user_action(self, action_name: str, action_data: Any) -> None:

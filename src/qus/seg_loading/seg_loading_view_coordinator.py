@@ -64,8 +64,15 @@ class SegLoadingViewCoordinator(QStackedWidget):
         self._seg_data: Optional[BmodeSeg] = None
         self._frame_brightness: int = 50  # Default brightness value
 
-        # Start with segmentation type selection
+        # Start with segmentation type selection, on the RF as loaded (the Manual ROI band-pass is set on Accept)
+        self._clear_rf_bandpass()
         self.show_seg_type_selection()
+
+    def _clear_rf_bandpass(self) -> None:
+        """Undo a Manual ROI RF band-pass, so other segmentation methods start from the RF as loaded."""
+        if getattr(self._image_data, "rf_bandpass", None) is not None:
+            from engines.qus.quantus.image_loading.rf_bandpass import apply_rf_bandpass
+            apply_rf_bandpass(self._image_data, None)
 
     # ============================================================================
     # CONTROLLER INPUT ROUTING - Route inputs from controller to appropriate widget
@@ -145,7 +152,8 @@ class SegLoadingViewCoordinator(QStackedWidget):
         self._roi_drawing_widget = None
         self._roi_preview_widget = None
         self._voi_drawing_widget = None
-        
+        self._clear_rf_bandpass()
+
         # Clear state
         self._selected_seg_type = None
         self._seg_data = None

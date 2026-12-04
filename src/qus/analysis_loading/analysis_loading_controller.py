@@ -265,4 +265,13 @@ class AnalysisLoadingController(BaseController):
         
     def cleanup(self) -> None:
         """Clean up resources."""
+        # Stop listening to the shared model before the view coordinator is deleted (going back from
+        # visualization rebuilds this page; the old controller must not keep reacting to model signals).
+        self.detach_from_model()
+        for signal, slot in ((self._model.analysis_completed, self._on_analysis_completed),
+                             (self._model.error_occurred, self._on_analysis_error)):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
         self.model.cleanup()

@@ -72,7 +72,8 @@ def segments_mask(segments, shape) -> np.ndarray:
 def quick_spectra(sample_rf: np.ndarray, reference_frames: np.ndarray, rows: Sequence[int] = None,
                   lines: Sequence[int] = None, fs_mhz: float = 0.0, method: str = "hann",
                   above_noise_db: float = ABOVE_NOISE_DB, avoid_freq: Sequence[float] = (),
-                  segments: Optional[Sequence[Tuple[int, int, int]]] = None) -> QuickSpectra:
+                  segments: Optional[Sequence[Tuple[int, int, int]]] = None,
+                  passband: Optional[dict] = None) -> QuickSpectra:
     """sample_rf: one RF frame (samples, lines); reference_frames: (frames, samples, lines); rows / lines: RF sample
     and beam-line range of the ROI (inclusive), or segments: (line, first row, last row) per beam line (a drawn ROI:
     the depths inside it on each line). The reference uses the same rows (cut to its depth) and lines."""
@@ -110,7 +111,8 @@ def quick_spectra(sample_rf: np.ndarray, reference_frames: np.ndarray, rows: Seq
     edges, thr, floors, infos = [], [], [], {}
     for name, ps in (("sample", s), ("reference", p)):
         peak = float(np.nanmax(ps)) if np.any(ps > 0) else 1.0
-        lo, hi, info = find_bw_edges(ps / peak, f, above_noise_db=above_noise_db, avoid_freq=avoid_freq)
+        lo, hi, info = find_bw_edges(ps / peak, f, above_noise_db=above_noise_db, avoid_freq=avoid_freq,
+                                     passband=passband)    # band-pass filtered RF: bands inside its passband
         edges.append((float(lo), float(hi)))
         thr.append(float(info["threshold_db"]))
         floors.append(float(info["noise_floor_db"]))
@@ -154,7 +156,7 @@ def tiles_mask(tiles, n_ax: int, n_lines: int, shape) -> np.ndarray:
 
 def quick_spectra_tiles(sample_rf: np.ndarray, reference_frames: np.ndarray, tiles, n_ax: int, n_lines: int,
                         fs_mhz: float, method: str = "hann", above_noise_db: float = ABOVE_NOISE_DB,
-                        avoid_freq: Sequence[float] = ()) -> QuickSpectra:
+                        avoid_freq: Sequence[float] = (), passband: Optional[dict] = None) -> QuickSpectra:
     """quick_spectra over rectangular windows (tile_windows): each window's lines are one column each (n_ax
     samples); the sample and reference spectra are the mean over every window's lines (the reference at the same
     rows and lines, over its frames)."""
@@ -168,5 +170,5 @@ def quick_spectra_tiles(sample_rf: np.ndarray, reference_frames: np.ndarray, til
         raise ValueError("no analysis window fits inside the ROI - draw a larger ROI")
     segments = [(l + j, r, r + n_ax - 1) for r, l in tiles for j in range(n_lines)]
     q = quick_spectra(smp, ref, fs_mhz=fs_mhz, method=method, above_noise_db=above_noise_db, avoid_freq=avoid_freq,
-                      segments=segments)
+                      segments=segments, passband=passband)
     return q
