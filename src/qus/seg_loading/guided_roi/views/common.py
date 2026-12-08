@@ -41,6 +41,22 @@ def style_axes(ax, title: str = None, xlabel: str = None, ylabel: str = None) ->
 IMAGE_BG = "black"        # background of the B-mode images (outside the sector)
 
 
+def probe_at_bottom(image) -> bool:
+    """True when the loader shows this image with the probe at the bottom (tilt 180: the image of tilt 0 flipped
+    top to bottom, left / right unchanged, e.g. Clarius endocavity probes, loader option probe_at_bottom). The
+    B-mode / depth axes here are plotted from RF-grid positions, so they follow it by reversing the depth limits
+    (depth_lim); the lateral axis is unchanged."""
+    try:
+        return abs(abs(float(getattr(image, "tilt", 0) or 0)) - 180.0) < 1e-6
+    except (TypeError, ValueError):
+        return False
+
+
+def depth_lim(shallow: float, deep: float, bottom: bool) -> tuple:
+    """Depth-axis limits: probe at the top (deep end at the bottom), or with bottom=True the probe at the bottom."""
+    return (shallow, deep) if bottom else (deep, shallow)
+
+
 def _clamp_range(a: float, b: float, home: tuple) -> tuple:
     """(a, b) shifted to lie inside home, keeping its width and orientation (an inverted depth axis stays so)."""
     lo_h, hi_h = sorted(home)

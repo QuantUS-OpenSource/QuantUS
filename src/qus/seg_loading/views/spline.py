@@ -1,5 +1,4 @@
 import numpy as np
-import pyvista as pv
 import scipy.interpolate as interpolate
 from numpy.matlib import repmat
 
@@ -54,6 +53,9 @@ def ellipsoidFitLS(pos):
 
 
 def calculateSpline3D(points):
+    # Imported here so the GUI still starts when pyvista/VTK can't load
+    # (e.g. Windows Smart App Control blocking VTK DLLs); only 3D VOIs need it.
+    import pyvista as pv
     cloud = pv.PolyData(points, force_float=False)
     volume = cloud.delaunay_3d(alpha=100)
     shell = volume.extract_geometry() # type: ignore

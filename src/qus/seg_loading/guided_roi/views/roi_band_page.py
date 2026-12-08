@@ -36,7 +36,7 @@ from src.qus.seg_loading.guided_roi import GUIDED_ROI
 from engines.qus.quantus.image_loading.frame_selection import roi_frames_to_cine
 from .common import (
     CollapsibleSection, SLIDER_STYLE,
-    IMAGE_BG, WheelZoom,
+    IMAGE_BG, WheelZoom, depth_lim, probe_at_bottom,
     BG, LOADING_TITLE, MUTED, SPEC_CMAP, STARTING_TEXT, TEXT, UNUSABLE, USABLE, Worker, bmode_db,
     default_roi_folder, error_label, first_frame, frame_numbers, heading,
     roi_file_path,
@@ -2284,6 +2284,7 @@ class RoiBandPage(QWidget):
         bright = self._frame_bright.get(f) if self._auto else None
         extra = dict(lateral=self._lateral[ra:rb:step, la:lb] * CM, axial=self._axial[ra:rb:step, la:lb] * CM,
                      bmode=b, vessel=vm, whole=(ra, rb, la, lb) == (0, n_ax, 0, n_lat),
+                     probe_at_bottom=probe_at_bottom(self._image),
                      bright=bright[ra:rb:step, la:lb] if bright is not None else None,
                      point=(tuple(v * CM for v in self._anchor_mm)
                             if self._auto and self._anchor_mm is not None and self._use_point.isChecked() else None))
@@ -2444,6 +2445,16 @@ class RoiBandPage(QWidget):
         raw = getattr(self, "_intersect_raw", None)
         if raw is not None:
             self._frame_fp.setdefault(self._frame, raw.sample)
+        stack_cache = getattr(self._image, "spectra_cache", None)   # image stack: computed before the ROIs
+        if stack_cache is not None:
+            pre_fp = stack_cache.frames_for(ref_key)
+            pre_vm = stack_cache.vessel.get(float(thr), {}) if vessel_on else {}
+            for f in range(self._n_frames):
+                o = self._numbers[f] - 1
+                if o in pre_fp:
+                    self._frame_fp.setdefault(f, pre_fp[o])
+                if o in pre_vm:
+                    self._frame_vmask.setdefault(f, pre_vm[o])
         frame_fp, frame_vmask, frame_bright, auto = self._frame_fp, self._frame_vmask, self._frame_bright, self._auto
         n = self._n_frames
         order = [self._frame] + [f for f in range(n) if f != self._frame]
@@ -3773,9 +3784,17 @@ class RoiBandPage(QWidget):
         frame, ref_key = self._frame, (self._windows, round(self._step.value(), 4))
         ref_cache = self._ref_fp
         cached = self._frame_fp.get(frame) if getattr(self, "_frame_fp_key", None) == ref_key else None
+        stack_cache = getattr(self._image, "spectra_cache", None)   # image stack: computed before the ROIs
+        if cached is None and stack_cache is not None:
+            cached = stack_cache.frames_for(ref_key).get(self._numbers[frame] - 1)
 
         def work():
             ref = ref_cache.get(ref_key)
+            if ref is None and stack_cache is not None:
+                ref = stack_cache.ref_fp.get(ref_key)
+                if ref is not None:
+                    ref_cache.clear()
+                    ref_cache[ref_key] = ref
             if ref is None:
                 ref = calc_first_pass_from_image(self._image, "phantom", **kw)
                 ref_cache.clear()
@@ -4172,8 +4191,10 @@ class RoiBandPage(QWidget):
         return cache.setdefault(full, top)
 
     def _image_depth_lim(self) -> tuple:
-        """Whole-image depth range (cm, deepest first) for the spectra plot."""
-        return float(np.nanmax(self._axial)) * CM, float(min(np.nanmin(self._axial), 0)) * CM
+        """Whole-image depth range (cm) for the B-mode and spectra plots: deepest first (probe at the top), or
+        shallowest first when the image is shown with the probe at the bottom."""
+        return depth_lim(float(min(np.nanmin(self._axial), 0)) * CM, float(np.nanmax(self._axial)) * CM,
+                         probe_at_bottom(self._image))
 
     def _show_roi_spectra(self, roi) -> None:
         """ROI panel: spectra averaged over the ROI's blocks at each depth row, zoomed to the ROI (fast: the
@@ -4209,7 +4230,7 @@ class RoiBandPage(QWidget):
         for line, zz in zip(self._roi_depth_lines, (z_top, z_bot)):
             line.set_ydata([zz, zz])
         pad = max(step, 0.08 * (z_bot - z_top))
-        axz.set_ylim(z_bot + pad, z_top - pad)
+        axz.set_ylim(*depth_lim(z_top - pad, z_bot + pad, probe_at_bottom(self._image)))
 
     def _roi_size_cm(self, roi) -> tuple:
         """Depth extent and width (at mid-depth, across the beam lines: the arc on a sector probe) in cm."""

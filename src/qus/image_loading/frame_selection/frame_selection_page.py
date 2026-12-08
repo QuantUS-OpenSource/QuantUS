@@ -23,7 +23,7 @@ from src.qus.seg_loading.guided_roi.views.common import (
     SLIDER_STYLE, section_rule,
     BG, IMAGE_BG, MUTED, SIDEBAR_WIDTH, TEXT, UNUSABLE, WheelZoom, Worker, error_label, format_frames, frame_numbers,
     heading, hint,
-    parse_frames, results_box, stop_worker, style_axes,
+    parse_frames, probe_at_bottom, results_box, stop_worker, style_axes,
 )
 from src.qus.seg_loading.guided_roi.views.roi_band_page import TOGGLE_STYLE, FrameStrip
 
@@ -471,6 +471,8 @@ class FrameSelectionPage(QWidget):
         else:
             w = im.shape[2] * float(self._image.lateral_res) / 10
             h = im.shape[1] * float(self._image.axial_res) / 10
+        if probe_at_bottom(self._image):         # the loader flipped the image top to bottom: depth runs upward
+            return [-w / 2, w / 2, 0, h]
         return [-w / 2, w / 2, h, 0]
 
     def _update_titles(self) -> None:
