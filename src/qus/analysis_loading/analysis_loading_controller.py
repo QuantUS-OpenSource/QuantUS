@@ -60,6 +60,8 @@ class AnalysisLoadingController(BaseController):
         # Forward view coordinator signals
         self._view_coordinator.user_action.connect(self._on_user_action)
         self._view_coordinator.back_requested.connect(self._on_back_requested)
+        if hasattr(self._model, "analysis_progress"):
+            self._model.analysis_progress.connect(self._on_analysis_progress)
         self._view_coordinator.close_requested.connect(self._on_close_requested)
         
     def _setup_analysis_options(self) -> None:
@@ -137,6 +139,12 @@ class AnalysisLoadingController(BaseController):
 
         self.user_action.emit("analysis_loading_completed", analysis_data)
     
+    def _on_analysis_progress(self, n_done: int, n_total: int) -> None:
+        """Cine clip: frames finished so far, on the page that started the run."""
+        widget = self._view_coordinator.currentWidget()
+        if self._analysis_running and hasattr(widget, "set_progress"):
+            widget.set_progress(n_done, n_total)
+
     def _on_analysis_error(self, error_message: str) -> None:
         """
         Handle analysis execution error.

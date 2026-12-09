@@ -23,6 +23,8 @@ from engines.qus.quantus.entrypoints import (
     seg_loading_step,
     analysis_config_step,
     analysis_step,
+    analysis_step_frames,
+    analysis_frames,
     visualization_step,
     data_export_step,
 )
@@ -138,9 +140,15 @@ class ConfigLoadingWorker(QThread):
 
 
 class AnalysisWorker(QThread):
-    """Worker thread for time-consuming analysis operations."""
+    """Worker thread for time-consuming analysis operations.
+
+    A cine clip whose ROI covers several frames (seg_data.frame_masks) is analysed frame by frame, frames in
+    parallel worker processes; the result is the analysis of the ROI's own frame (seg_data.frame, else the
+    first), carrying every frame's analysis in .frame_analyses ({frame: analysis}) for the preview's frame
+    slider. frame_progress(n_done, n_total) is emitted as frames finish."""
     finished = pyqtSignal(ParamapAnalysis)
     error_msg = pyqtSignal(str)
+    frame_progress = pyqtSignal(int, int)
 
     def __init__(self, analysis_type: str, image_data: UltrasoundRfImage, config_data: RfAnalysisConfig, 
                  seg_data: BmodeSeg, analysis_functions: list, analysis_kwargs: dict):
@@ -155,14 +163,28 @@ class AnalysisWorker(QThread):
     def run(self):
         """Execute the analysis in background thread."""        
         try:
-            analysis_data = analysis_step(
-                self.analysis_type,
-                self.image_data,
-                self.config_data,
-                self.seg_data,
-                self.analysis_functions,
-                **self.analysis_kwargs
-            )
+            frames = analysis_frames(self.image_data, self.seg_data)
+            if len(frames) <= 1:
+                analysis_data = analysis_step(
+                    self.analysis_type,
+                    self.image_data,
+                    self.config_data,
+                    self.seg_data,
+                    self.analysis_functions,
+                    **self.analysis_kwargs
+                )
+                analysis_data.frame_analyses = None
+            else:
+                from src.qus.seg_loading.guided_roi.frame_precompute import n_workers
+                self.frame_progress.emit(0, len(frames))
+                per_frame = analysis_step_frames(
+                    self.analysis_type, self.image_data, self.config_data, self.seg_data,
+                    self.analysis_functions, frames=frames, n_workers=n_workers(),
+                    on_frame_done=lambda _f, n, total: self.frame_progress.emit(n, total),
+                    **self.analysis_kwargs)
+                own = getattr(self.seg_data, "frame", None)
+                analysis_data = per_frame[own] if own in per_frame else next(iter(per_frame.values()))
+                analysis_data.frame_analyses = per_frame
             self.finished.emit(analysis_data)
             
         except Exception as e:
@@ -188,6 +210,7 @@ class ApplicationModel(BaseModel):
     segmentation_loaded = pyqtSignal(BmodeSeg)
     config_loaded = pyqtSignal(RfAnalysisConfig)
     analysis_completed = pyqtSignal(ParamapAnalysis)
+    analysis_progress = pyqtSignal(int, int)    # frames done, frames in the run (cine clips)
 
     def __init__(self):
         super().__init__()
@@ -1136,6 +1159,7 @@ class ApplicationModel(BaseModel):
         # Connect worker signals
         self._analysis_worker.finished.connect(self._on_analysis_complete)
         self._analysis_worker.error_msg.connect(self._emit_error)
+        self._analysis_worker.frame_progress.connect(self.analysis_progress.emit)
         
         # Start analysis
         self._set_loading(True)

@@ -622,7 +622,12 @@ class AnalysisSetupPage(QWidget, BaseViewMixin):
     def show_loading(self) -> None:
         super().show_loading()
         self._run.setEnabled(False)
+        self._running.setText("Running the analysis...")
         self._running.show()
+
+    def set_progress(self, n_done: int, n_total: int) -> None:
+        """Cine clip: each frame is analysed with its own ROI (several frames at once)."""
+        self._running.setText(f"Running the analysis: {n_done} of {n_total} frames done...")
 
     def hide_loading(self) -> None:
         super().hide_loading()
