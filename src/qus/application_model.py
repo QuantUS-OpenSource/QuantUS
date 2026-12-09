@@ -67,6 +67,9 @@ class ScanLoadingWorker(QThread):
                 self.phantom_path, 
                 **self.scan_loader_kwargs
             )
+            # spectra computed in advance for an image stack (image_data.spectra_cache; None if there are none)
+            from src.qus.image_loading.image_stack.spectra_cache import attach_spectra_cache
+            attach_spectra_cache(image_data, self.image_path, self.phantom_path, self.scan_loader_kwargs)
             self.finished.emit(image_data)
             
         except Exception as e:

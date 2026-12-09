@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 
-from .common import BG, MUTED, SPEC_CMAP, TEXT, UNUSABLE, USABLE, style_axes
+from .common import BG, MUTED, SPEC_CMAP, TEXT, UNUSABLE, USABLE, depth_lim, style_axes
 
 ROI_YELLOW = "#ffd84d"
 VESSEL = "#3fe0ff"
@@ -657,8 +657,9 @@ class FrameReviewDialog(QDialog):
             ax.plot([d["point"][0]], [d["point"][1]], linestyle="none", marker="+", markersize=9,
                     markeredgewidth=1.2, color=POINT)
         ax.set_aspect("equal", adjustable="box")
+        bottom = bool(d.get("probe_at_bottom"))
         ax.set_xlim(float(np.nanmin(d["lateral"])), float(np.nanmax(d["lateral"])))
-        ax.set_ylim(float(np.nanmax(d["axial"])), float(np.nanmin(d["axial"])))
+        ax.set_ylim(*depth_lim(float(np.nanmin(d["axial"])), float(np.nanmax(d["axial"])), bottom))
         style_axes(ax, "Whole frame" + ("" if d.get("roi_x") is None else " (ROI in red)") if d.get("whole")
                    else "B-mode around the ROI", "Lateral (cm)", "Depth (cm)")
         ax.set_facecolor("black")
@@ -683,7 +684,8 @@ class FrameReviewDialog(QDialog):
                              [zt, zt, zb, zb, zt], color="white", linewidth=2)
             depths = d["depths"]
             step = float(np.median(np.diff(depths))) if depths.size > 1 else 0.1
-            axs.set_ylim(float(depths.max()) + step, float(depths.min()) - step)
+            axs.set_ylim(*depth_lim(float(depths.min()) - step, float(depths.max()) + step,
+                                   bool(d.get("probe_at_bottom"))))
             if d.get("xmax"):
                 axs.set_xlim(0, d["xmax"])
         band_txt = (f"{b.f_low_roi:.2f} - {b.f_high_roi:.2f} MHz ({b.bw_mhz:.2f} MHz)"

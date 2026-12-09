@@ -44,7 +44,7 @@ from src.qus.seg_loading.guided_roi.quick_spectrum import (
 )
 from .common import (
     CollapsibleSection, SLIDER_STYLE,
-    IMAGE_BG, WheelZoom, WINDOWS_USED, default_roi_folder, roi_file_path,
+    IMAGE_BG, WheelZoom, WINDOWS_USED, depth_lim, probe_at_bottom, default_roi_folder, roi_file_path,
     BG, MUTED, SIDEBAR_WIDTH, TEXT, UNUSABLE, Worker, bmode_db, error_label, frame_numbers, heading, hint,
     results_box, stop_worker, style_axes, style_legend,
 )
@@ -715,8 +715,9 @@ class ManualRoiPage(QWidget):
         (self._draft_line,) = ax.plot([], [], color=DRAFT, linewidth=2.0)
         (self._draft_pts,) = ax.plot([], [], "o", color=DRAFT, markersize=5, markeredgecolor="black")
         ax.set_aspect("equal", adjustable="box")
+        bottom = probe_at_bottom(self._image)          # shown as the loader shows it (tilt 180: probe at the bottom)
         ax.set_xlim(float(np.nanmin(self._lateral)) * CM, float(np.nanmax(self._lateral)) * CM)
-        ax.set_ylim(float(np.nanmax(self._axial)) * CM, float(min(np.nanmin(self._axial), 0)) * CM)
+        ax.set_ylim(*depth_lim(float(min(np.nanmin(self._axial), 0)) * CM, float(np.nanmax(self._axial)) * CM, bottom))
         self._selector = RectangleSelector(          # the same box as Guided ROI
             ax, self._on_box, useblit=True, button=[1], minspanx=0.05, minspany=0.05, spancoords="data",
             interactive=True, drag_from_anywhere=True,   # drag inside the box to move it
@@ -942,6 +943,8 @@ class ManualRoiPage(QWidget):
         self._canvas.draw_idle()
 
     def _start_vessel_map(self) -> None:
+        if getattr(self, "_shut_down", False):
+            return
         if self._vessel_worker is not None and self._vessel_worker.isRunning():
             return                                          # _on_vessels starts the one for the new frame
         frame, bp, gen = self._frame, self._display_bp, self._bp_gen
@@ -1113,6 +1116,8 @@ class ManualRoiPage(QWidget):
         self._spec_timer.start()
 
     def _run_spectrum(self) -> None:
+        if getattr(self, "_shut_down", False):
+            return
         key = self._spectrum_key()
         if key is None or key == getattr(self, "_spec_key", "unset"):
             return
@@ -1244,6 +1249,12 @@ class ManualRoiPage(QWidget):
         return RoiBand.from_mhz(*q.band)
 
     def shutdown(self) -> None:
+        """The page is going: ignore running computations and start no new ones (a pending spectrum timer would
+        otherwise start one whose result reaches deleted widgets)."""
+        self._shut_down = True
+        timer = getattr(self, "_spec_timer", None)
+        if timer is not None:
+            timer.stop()
         stop_worker(getattr(self, "_spec_worker", None))
         stop_worker(getattr(self, "_win_worker", None))
         stop_worker(getattr(self, "_vessel_worker", None))
@@ -1547,6 +1558,11 @@ class ManualRoiPage(QWidget):
         if self._load and not self._asked_file:     # Load ROI: ask for the file straight away (once)
             self._asked_file = True
             QTimer.singleShot(0, self._open_file)
+
+    def open_roi_file(self, path) -> bool:
+        """Open this ROI file instead of asking for one (Load ROI in an image stack: the image's logged ROI)."""
+        self._asked_file = True
+        return self.load_file(path)
 
     def _open_file(self) -> None:
         start = str(self._default_save_path())

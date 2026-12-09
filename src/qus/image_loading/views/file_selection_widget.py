@@ -68,9 +68,22 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         self._choose_phantom_folder_button.setStyleSheet(self._ui.choose_phantom_path_button.styleSheet())
         self._ui.choosePhantomButtonsLayout.insertWidget(1, self._choose_phantom_folder_button)
 
+        # "Choose Folder" for the image: an image stack (every image in the folder and its subfolders, one after
+        # another, an ROI drawn on each; src/qus/image_loading/image_stack). Styled like its neighbours.
+        self._choose_image_folder_button = QPushButton("Choose Folder", self)
+        self._choose_image_folder_button.setMinimumSize(self._ui.choose_image_path_button.minimumSize())
+        self._choose_image_folder_button.setMaximumSize(self._ui.choose_image_path_button.maximumSize())
+        self._choose_image_folder_button.setStyleSheet(self._ui.choose_image_path_button.styleSheet())
+        self._choose_image_folder_button.setToolTip(
+            "Image stack: choose a folder to draw an ROI on every image in it (and its subfolders), one after "
+            "another, all with the reference below. Each ROI is saved next to its image; a log of what is done "
+            "is kept in the folder, so you can stop and carry on later.")
+        self._ui.chooseImageButtonsLayout.insertWidget(1, self._choose_image_folder_button)
+
         # Store widgets that should be disabled during loading
         self._loading_widgets = [
             self._ui.choose_image_path_button,
+            self._choose_image_folder_button,
             self._ui.choose_phantom_path_button,
             self._choose_phantom_folder_button,
             self._ui.clear_image_path_button,
@@ -81,7 +94,8 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         
         # Update labels to reflect selected scan type
         self._ui.select_data_label.setText(f"Select {self._scan_type_name} Files")
-        self._ui.image_path_label.setText(f"Input Path to Image file\n ({', '.join(self._file_extensions)})")
+        self._ui.image_path_label.setText(f"Input Path to Image file\n ({', '.join(self._file_extensions)}; "
+                                          "or a folder: an ROI on every image)")
         self._ui.phantom_path_label.setText(f"Input Path(s) to Phantom file(s) or folder\n "
                                             f"({', '.join(self._file_extensions)}; "
                                             "several files or a folder of captures are averaged)")
@@ -100,6 +114,7 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
     def _connect_signals(self) -> None:
         """Connect UI signals to internal handlers."""
         self._ui.choose_image_path_button.clicked.connect(self._on_choose_image_path)
+        self._choose_image_folder_button.clicked.connect(self._on_choose_image_folder)
         self._ui.choose_phantom_path_button.clicked.connect(self._on_choose_phantom_path)
         self._choose_phantom_folder_button.clicked.connect(self._on_choose_phantom_folder)
         self._ui.clear_image_path_button.clicked.connect(self._ui.image_path_input.clear)
@@ -150,6 +165,12 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         """Handle phantom file selection (one or more files)."""
         self._select_file_helper(self._ui.phantom_path_input, self._file_extensions, multiple=True)
 
+    def _on_choose_image_folder(self) -> None:
+        """Pick an image stack folder: every image in it gets an ROI, one after another."""
+        folder = QFileDialog.getExistingDirectory(self, "Choose image stack folder (an ROI on every image)")
+        if folder:
+            self._ui.image_path_input.setText(folder)
+
     def _on_choose_phantom_folder(self) -> None:
         """Pick a reference folder; the scan loader finds every capture inside it."""
         folder = QFileDialog.getExistingDirectory(self, "Choose reference phantom folder")
@@ -174,7 +195,12 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
             if not os.path.exists(phantom_path):
                 self.show_error(f"Phantom file does not exist: {os.path.basename(phantom_path)}")
                 return
-        if not image_path.endswith(tuple(self._file_extensions)):
+        stack = None
+        if os.path.isdir(image_path):                 # image stack: every image in the folder
+            stack = self._build_stack(image_path, phantom_paths)
+            if stack is None:
+                return
+        elif not image_path.endswith(tuple(self._file_extensions)):
             self.show_error(f"Image file must have one of the following extensions: {', '.join(self._file_extensions)}")
             return
         for phantom_path in phantom_paths:
@@ -206,12 +232,154 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
                     
                     scan_loader_kwargs[option] = value
         
+        phantom = phantom_paths[0] if len(phantom_paths) == 1 else phantom_paths
+        if stack is not None:
+            from src.qus.image_loading.image_stack.stack_bar import resolve_reference
+            stack.scan_loader_kwargs = dict(scan_loader_kwargs)
+            # every image to do without a matching reference first (choose one or skip it), so the spectra of the
+            # whole stack can be computed in one go before any ROI is drawn
+            for i, e in enumerate(stack.entries):
+                if e.status == "pending" and stack.needs_reference(i):
+                    if resolve_reference(self, stack, i) == "cancel":
+                        return
+            self._precompute_stack_spectra(stack)
+            start = stack.first_unfinished(stack.index)
+            if start is None:
+                self.show_error("Every image of the stack is done or skipped.")
+                return
+            stack.index = start
+            # the first image not done yet (carries on a pass); no matching reference: choose one or skip it
+            while True:
+                answer = resolve_reference(self, stack, stack.index)
+                if answer == "ok":
+                    break
+                if answer == "cancel":
+                    return
+                nxt = stack.first_unfinished(stack.index + 1)
+                if nxt is None:
+                    self.show_error("Every image of the stack is done or skipped.")
+                    return
+                stack.index = nxt
+            image_path = str(stack.current.path)
+            phantom = stack.reference_for()
         self.files_selected.emit({
             'image_path': image_path,
-            'phantom_path': phantom_paths[0] if len(phantom_paths) == 1 else phantom_paths,
-            'scan_loader_kwargs': scan_loader_kwargs
+            'phantom_path': phantom,
+            'scan_loader_kwargs': scan_loader_kwargs,
+            'image_stack': stack,                       # None for one image
         })
         
+    def _precompute_stack_spectra(self, stack) -> None:
+        """Power spectra (correlation lengths, window, power check of every frame, vessel guide) of every image to
+        do, before any ROI is drawn, with one progress bar. Cancel: the rest are computed when they are reached."""
+        from PyQt6.QtCore import QEventLoop
+        from PyQt6.QtWidgets import QMessageBox, QProgressDialog
+        from src.qus.image_loading.image_stack.spectra_cache import precompute_stack
+        from src.qus.seg_loading.guided_roi.views.common import Worker
+        import threading
+
+        todo = [i for i, e in enumerate(stack.entries) if e.status == "pending" and e.reference]
+        if not todo:
+            return
+        scan_type = self._scan_type_name.lower().replace(" ", "_")
+        bar = QProgressDialog("Computing the power spectra of every image...", "Stop (compute the rest when reached)",
+                              0, 1000, self)
+        bar.setWindowTitle("Image stack: power spectra")
+        bar.setWindowModality(Qt.WindowModality.WindowModal)
+        bar.setMinimumDuration(0)
+        bar.setMinimumWidth(560)
+        bar.setAutoClose(False)
+        bar.setAutoReset(False)
+        bar.setValue(0)
+        cancel = threading.Event()
+        bar.canceled.connect(cancel.set)
+        result, loop = {}, QEventLoop(self)
+
+        def on_progress(frac: float, text: str) -> None:
+            if not cancel.is_set():
+                bar.setValue(int(1000 * min(1.0, frac)))
+                bar.setLabelText(f"Computing the power spectra of {len(todo)} images ({frac:.0%})\n\n{text}")
+
+        worker = Worker(lambda progress: precompute_stack(stack, scan_type, todo, progress, cancel.is_set), self,
+                        with_progress=True)
+        worker.progress.connect(on_progress)
+        worker.done.connect(lambda r: (result.update(r), loop.quit()))
+        worker.failed.connect(lambda e: (result.update(error=str(e)), loop.quit()))
+        worker.start()
+        loop.exec()
+        bar.close()
+        failed = result.get("failed") or {}
+        if result.get("error") or failed:
+            lines = [f"{k}: {v}" for k, v in failed.items()] or [result.get("error", "")]
+            QMessageBox.warning(self, "Image stack: power spectra",
+                                "The power spectra could not be computed in advance for "
+                                f"{len(failed) or 'some'} image(s); they are computed when reached.\n\n"
+                                + "\n".join(lines[:10]))
+
+    def _build_stack(self, folder: str, phantom_paths: list):
+        """The image stack of folder (None, with the error shown, if there is none). Clarius: a reference per
+        image from the reference files / folder(s) (matching rf.yml settings); a summary is shown to confirm."""
+        from PyQt6.QtWidgets import QApplication, QMessageBox, QProgressDialog
+        from src.qus.image_loading.image_stack import ImageStack
+
+        match = "clarius" in self._scan_type_name.lower()
+        progress = QProgressDialog("Reading the image stack...", None, 0, 100, self)
+        progress.setWindowTitle("Image stack")
+        progress.setMinimumDuration(400)
+
+        def step(text: str, i: int, n: int) -> None:
+            progress.setLabelText(f"{text}... ({i + 1} of {n})")
+            progress.setValue(int(100 * (i + 1) / max(n, 1)))
+            QApplication.processEvents()
+
+        try:
+            stack = ImageStack.from_folder(folder, self._file_extensions,
+                                           phantom_paths[0] if len(phantom_paths) == 1 else phantom_paths,
+                                           match_references=match, progress=step)
+        except Exception as e:
+            self.show_error(f"Image stack: {e}")
+            return None
+        finally:
+            progress.close()
+        if not len(stack):
+            self.show_error(f"No image files ({', '.join(self._file_extensions)}) found in "
+                            f"{os.path.basename(folder)} or its subfolders")
+            return None
+        if stack.first_unfinished() is None:
+            self.show_error(f"All {len(stack)} images in this folder are already done or skipped "
+                            f"(see {stack.log_path.name} there). Open one image to redo it, or remove "
+                            "the log to start again.")
+            return None
+        if stack.library is None:
+            return stack
+
+        # what was found: images, references, which images have a matching reference
+        c = stack.counts()
+        lib = stack.library
+        todo = [e for e in stack.entries if e.status == "pending"]
+        unmatched = [e for e in todo if not e.reference]
+        text = (f"{len(stack)} images in {os.path.basename(folder)} ({c['done']} done, {c['skipped']} skipped, "
+                f"{len(todo)} to do).\n"
+                f"References: {lib.n_captures} captures in {len(lib.sets)} reference set(s).\n\n"
+                f"{len(todo) - len(unmatched)} of the {len(todo)} images to do have a reference with matching "
+                f"settings (each gets the matching reference nearest to it in the folders).")
+        if unmatched:
+            text += (f"\n{len(unmatched)} have none: you will be asked to choose a reference (or skip the image) "
+                     "when you reach them.")
+        if lib.unreadable:
+            text += f"\n{len(lib.unreadable)} reference capture(s) could not be read and are not used."
+        box = QMessageBox(QMessageBox.Icon.Question, "Image stack", text,
+                          QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, self)
+        start = box.button(QMessageBox.StandardButton.Ok)
+        start.setText("Start")
+        if lib.unreadable:      # the only details worth a list: which reference captures are not used
+            box.setDetailedText("Reference captures not read:\n" +
+                                "\n".join(f"  {k}: {v}" for k, v in lib.unreadable.items()))
+        box.exec()
+        if box.clickedButton() is not start:
+            return None
+        return stack
+
     def _on_back_clicked(self) -> None:
         """Handle back button click."""
         self.clear_error()

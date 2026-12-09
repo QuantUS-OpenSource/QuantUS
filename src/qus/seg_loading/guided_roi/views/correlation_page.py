@@ -23,7 +23,7 @@ CM = 0.1   # plots / depths in cm (window sizes stay in mm), as the ROI screens
 from .common import (
     CollapsibleSection,
     AXIAL, BG, LATERAL, MUTED, REGION, SIDEBAR_WIDTH, TEXT, Worker, bmode_db, error_label, first_frame, heading, hint,
-    results_box, stop_worker, style_axes, style_legend,
+    results_box, stop_worker, style_axes, style_legend, depth_lim, probe_at_bottom,
 )
 
 CUSTOM = "Custom"
@@ -217,6 +217,13 @@ class CorrelationPage(QWidget):
         self._error.hide()
         self._next_button.setEnabled(False)
         self._results.setText("Computing correlation lengths...")
+        cache = getattr(self._image, "spectra_cache", None)      # image stack: computed before the ROIs
+        if cache is not None:
+            from src.qus.image_loading.image_stack.spectra_cache import correlation_key
+            hit = cache.correlation.get(correlation_key(kw))
+            if hit is not None:
+                QTimer.singleShot(0, lambda: self._on_done(hit))
+                return
         self._worker = Worker(lambda: correlation_lengths_from_image(self._image, source="phantom", **kw), self)
         self._worker.done.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
@@ -375,7 +382,8 @@ class CorrelationPage(QWidget):
         ax.tick_params(labelleft=False)
         ax.set_xlim(left=0)
 
-        ax0.set_ylim(float(np.nanmax(self._axial)) * CM, float(min(np.nanmin(self._axial), 0)) * CM)
+        ax0.set_ylim(*depth_lim(float(min(np.nanmin(self._axial), 0)) * CM, float(np.nanmax(self._axial)) * CM,
+                               probe_at_bottom(self._image)))
         fig.suptitle(f"Speckle Correlation Lengths\n"
                      f"Threshold {r.threshold:g}, "
                      f"measurement window {r.window_length_mm:g} x {r.window_width_mm:g} mm\n"
