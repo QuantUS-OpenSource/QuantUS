@@ -17,7 +17,9 @@ from PyQt6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWid
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.seg_loading.guided_roi.probe import detect_probe_preset
-from src.qus.seg_loading.guided_roi.windows import WINDOW_MAX_DEPTH_MM, usable_depth_range
+from src.qus.seg_loading.guided_roi.windows import (
+    WINDOW_MAX_DEPTH_MM, usable_depth_range, window_depth_range, window_over_depths,
+)
 
 MAX_WINDOW_ROUNDS = 3   # first pass -> usable depths -> window -> first pass ...
 from .correlation_page import CorrelationPage
@@ -35,6 +37,8 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
         self.__init_base_view__(parent)
         self._detected_preset = detect_probe_preset(image_data)
         self._rounds = 0
+        self._tried = set()               # windows used in this run of rounds: one coming back ends them
+        self._applied_settings = None     # correlation settings the rounds started from
 
         self._roi = RoiBandPage(image_data, auto=auto)
         layout = QVBoxLayout(self)
@@ -74,9 +78,37 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
         self._dialog.raise_()
 
     def _apply_correlation(self, correlation) -> None:
-        """New correlation lengths: window over the current usable depths (all depths the first time)."""
+        """New correlation lengths: window over the current usable depths (all depths the first time). The same
+        settings again (the page can report a result twice, e.g. a stack's cached one) do not restart the rounds:
+        they would end on another window than the stack's precomputed spectra (spectra_cache.precompute_image)."""
+        settings = self._correlation.settings()
+        if settings == self._applied_settings and self._roi._windows is not None:
+            return
+        self._applied_settings = settings
         self._rounds = 0
+        self._tried = set()
+        if self._start_from_stack_cache(settings):
+            return
         self._apply_window()
+
+    def _start_from_stack_cache(self, settings) -> bool:
+        """Image stack: the window rounds already ran in the background (spectra_cache.precompute_image) with these
+        correlation settings: start on their final window, over the depths it was taken over, instead of running the
+        rounds again (one power check and one drawing instead of two or three). False: run them as usual."""
+        cache = getattr(self._roi._image, "spectra_cache", None)
+        if cache is None or getattr(cache, "windows", None) is None or not getattr(cache, "correlation_key", ""):
+            return False
+        from src.qus.image_loading.image_stack.spectra_cache import correlation_key
+        if correlation_key(settings) != cache.correlation_key:
+            return False
+        self._correlation.set_window_depth_range(cache.window_depths)
+        w = self._correlation.recommended_window()
+        if (w["ax_window_mm"], w["lat_window_mm"]) != tuple(cache.windows):   # not the same window: compute
+            self._correlation.set_window_depth_range(None)
+            return False
+        self._rounds = MAX_WINDOW_ROUNDS              # no more rounds after the first power check
+        self._apply_window()
+        return True
 
     def _on_first_pass(self, intersect) -> None:
         """Window over the depths this first pass found usable; rerun the first pass if it changed."""
@@ -84,6 +116,12 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
             return
         depths = usable_depth_range(intersect)
         if depths is None:
+            return
+        # the window can flip between two sizes (each one's usable depths give the other): stop at the first
+        # window that comes back, so the screen and the stack precompute end on the same one
+        w = window_over_depths(self._correlation.result,
+                               window_depth_range(depths, self._correlation.preset_name()))
+        if (w["ax_window_mm"], w["lat_window_mm"]) in self._tried:
             return
         self._rounds += 1
         self._correlation.set_window_depth_range(depths)
@@ -114,11 +152,21 @@ class WindowRoiWidget(QWidget, BaseViewMixin):
             f"From correlation lengths on the reference phantom ({source}; {depths})")
         # saved with the ROI: the Measured from the Data config re-measures inside the ROI with these
         self._roi.correlation_settings = dict(self._correlation.settings(), preset=preset)
+        self._tried.add((w["ax_window_mm"], w["lat_window_mm"]))
         self._roi.set_windows(w["ax_window_mm"], w["lat_window_mm"])
 
     def _on_accepted(self, data: dict) -> None:
         self.roi_accepted.emit(dict(data, seg_loader_kwargs={}, correlation=self._correlation.result,
                                     **self._band_for_config(data.get("roi"))))
+
+    def show_saved_roi(self, path) -> None:
+        """Image stack: draw this image's saved ROI again (RoiBandPage.show_saved_roi)."""
+        self._roi.show_saved_roi(path)
+
+    def save_roi_for_stack(self):
+        """Image stack, going to another image: the drawn ROI is saved as if accepted (RoiBandPage.save_roi_for_stack):
+        its path, None (no ROI drawn) or False (a check question answered No: stay)."""
+        return self._roi.save_roi_for_stack()
 
     def _band_for_config(self, roi) -> dict:
         """The ROI's band (shared by sample and reference in every depth row) for the config step, as Manual

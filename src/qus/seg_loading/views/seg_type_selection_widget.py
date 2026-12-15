@@ -152,6 +152,13 @@ class SegTypeSelectionWidget(QWidget, BaseViewMixin):
         if self._cards.selected() is None:
             self._on_card_selected("")
 
+    def set_stack_mode(self, folder_name: str, n_images: int) -> None:
+        """The page asks once for a whole image stack: the method chosen is used on every image."""
+        self._ui.select_type_label.setText(f"ROI method for all {n_images} images:")
+        self._ui.imageLabel.setText("Stack:")
+        self._ui.image_path_input.setText(f"{folder_name} ({n_images} images)")
+        self._ui.phantom_path_input.setText("matched to each image")
+
     def get_selected_seg_type(self) -> str:
         """Get the currently selected segmentation type ('' if none)."""
         key = self._cards.selected() if self._cards else None

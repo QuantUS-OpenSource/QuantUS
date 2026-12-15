@@ -242,6 +242,16 @@ class AnalysisLoadingController(BaseController):
     # PUBLIC INTERFACE - Methods called by application controller
     # ============================================================================
     
+    @property
+    def analysis_type(self) -> Optional[str]:
+        """The analysis type the setup page runs (e.g. paramap)."""
+        return self._selected_analysis_type
+
+    def set_batch(self, n_images: int) -> None:
+        """Image stack batch analysis: the setup page offers "Run on all n images" (action
+        analysis_setup_batch_run, forwarded to the application controller)."""
+        self._view_coordinator.set_batch(n_images)
+
     def get_widget(self) -> AnalysisLoadingViewCoordinator:
         """Get the view coordinator widget."""
         return self._view_coordinator

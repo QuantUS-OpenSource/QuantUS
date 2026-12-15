@@ -233,16 +233,27 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
                     scan_loader_kwargs[option] = value
         
         phantom = phantom_paths[0] if len(phantom_paths) == 1 else phantom_paths
+        if stack is not None and getattr(stack, "batch_analysis", False):
+            # batch analysis: the first image with an ROI is loaded as the example (application controller)
+            from src.qus.image_loading.image_stack.batch import batch_items
+            stack.scan_loader_kwargs = dict(scan_loader_kwargs)
+            items = batch_items(stack)
+            if not items:
+                self.show_error("No image of this stack has an ROI file (logged done, file found).")
+                return
+            self.files_selected.emit({'image_path': items[0].image_path, 'phantom_path': items[0].reference,
+                                      'scan_loader_kwargs': scan_loader_kwargs, 'image_stack': stack,
+                                      'batch_analysis': True})
+            return
         if stack is not None:
             from src.qus.image_loading.image_stack.stack_bar import resolve_reference
             stack.scan_loader_kwargs = dict(scan_loader_kwargs)
-            # every image to do without a matching reference first (choose one or skip it), so the spectra of the
-            # whole stack can be computed in one go before any ROI is drawn
+            # every image to do without a matching reference first (choose one or skip it); the spectra of the other
+            # images are computed in the background once Guided / Automatic ROI is chosen (application controller)
             for i, e in enumerate(stack.entries):
                 if e.status == "pending" and stack.needs_reference(i):
                     if resolve_reference(self, stack, i) == "cancel":
                         return
-            self._precompute_stack_spectra(stack)
             start = stack.first_unfinished(stack.index)
             if start is None:
                 self.show_error("Every image of the stack is done or skipped.")
@@ -269,58 +280,12 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
             'image_stack': stack,                       # None for one image
         })
         
-    def _precompute_stack_spectra(self, stack) -> None:
-        """Power spectra (correlation lengths, window, power check of every frame, vessel guide) of every image to
-        do, before any ROI is drawn, with one progress bar. Cancel: the rest are computed when they are reached."""
-        from PyQt6.QtCore import QEventLoop
-        from PyQt6.QtWidgets import QMessageBox, QProgressDialog
-        from src.qus.image_loading.image_stack.spectra_cache import precompute_stack
-        from src.qus.seg_loading.guided_roi.views.common import Worker
-        import threading
-
-        todo = [i for i, e in enumerate(stack.entries) if e.status == "pending" and e.reference]
-        if not todo:
-            return
-        scan_type = self._scan_type_name.lower().replace(" ", "_")
-        bar = QProgressDialog("Computing the power spectra of every image...", "Stop (compute the rest when reached)",
-                              0, 1000, self)
-        bar.setWindowTitle("Image stack: power spectra")
-        bar.setWindowModality(Qt.WindowModality.WindowModal)
-        bar.setMinimumDuration(0)
-        bar.setMinimumWidth(560)
-        bar.setAutoClose(False)
-        bar.setAutoReset(False)
-        bar.setValue(0)
-        cancel = threading.Event()
-        bar.canceled.connect(cancel.set)
-        result, loop = {}, QEventLoop(self)
-
-        def on_progress(frac: float, text: str) -> None:
-            if not cancel.is_set():
-                bar.setValue(int(1000 * min(1.0, frac)))
-                bar.setLabelText(f"Computing the power spectra of {len(todo)} images ({frac:.0%})\n\n{text}")
-
-        worker = Worker(lambda progress: precompute_stack(stack, scan_type, todo, progress, cancel.is_set), self,
-                        with_progress=True)
-        worker.progress.connect(on_progress)
-        worker.done.connect(lambda r: (result.update(r), loop.quit()))
-        worker.failed.connect(lambda e: (result.update(error=str(e)), loop.quit()))
-        worker.start()
-        loop.exec()
-        bar.close()
-        failed = result.get("failed") or {}
-        if result.get("error") or failed:
-            lines = [f"{k}: {v}" for k, v in failed.items()] or [result.get("error", "")]
-            QMessageBox.warning(self, "Image stack: power spectra",
-                                "The power spectra could not be computed in advance for "
-                                f"{len(failed) or 'some'} image(s); they are computed when reached.\n\n"
-                                + "\n".join(lines[:10]))
-
     def _build_stack(self, folder: str, phantom_paths: list):
         """The image stack of folder (None, with the error shown, if there is none). Clarius: a reference per
         image from the reference files / folder(s) (matching rf.yml settings); a summary is shown to confirm."""
-        from PyQt6.QtWidgets import QApplication, QMessageBox, QProgressDialog
+        from PyQt6.QtWidgets import QApplication, QProgressDialog
         from src.qus.image_loading.image_stack import ImageStack
+        from src.qus.image_loading.image_stack.stack_bar import StackStartDialog
 
         match = "clarius" in self._scan_type_name.lower()
         progress = QProgressDialog("Reading the image stack...", None, 0, 100, self)
@@ -345,40 +310,53 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
             self.show_error(f"No image files ({', '.join(self._file_extensions)}) found in "
                             f"{os.path.basename(folder)} or its subfolders")
             return None
-        if stack.first_unfinished() is None:
-            self.show_error(f"All {len(stack)} images in this folder are already done or skipped "
-                            f"(see {stack.log_path.name} there). Open one image to redo it, or remove "
-                            "the log to start again.")
-            return None
-        if stack.library is None:
+        if stack.first_unfinished() is not None and stack.library is None:
             return stack
+        self._ask_about_hand_chosen_references(stack)
 
-        # what was found: images, references, which images have a matching reference
-        c = stack.counts()
-        lib = stack.library
-        todo = [e for e in stack.entries if e.status == "pending"]
-        unmatched = [e for e in todo if not e.reference]
-        text = (f"{len(stack)} images in {os.path.basename(folder)} ({c['done']} done, {c['skipped']} skipped, "
-                f"{len(todo)} to do).\n"
-                f"References: {lib.n_captures} captures in {len(lib.sets)} reference set(s).\n\n"
-                f"{len(todo) - len(unmatched)} of the {len(todo)} images to do have a reference with matching "
-                f"settings (each gets the matching reference nearest to it in the folders).")
-        if unmatched:
-            text += (f"\n{len(unmatched)} have none: you will be asked to choose a reference (or skip the image) "
-                     "when you reach them.")
-        if lib.unreadable:
-            text += f"\n{len(lib.unreadable)} reference capture(s) could not be read and are not used."
-        box = QMessageBox(QMessageBox.Icon.Question, "Image stack", text,
-                          QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, self)
-        start = box.button(QMessageBox.StandardButton.Ok)
-        start.setText("Start")
-        if lib.unreadable:      # the only details worth a list: which reference captures are not used
-            box.setDetailedText("Reference captures not read:\n" +
-                                "\n".join(f"  {k}: {v}" for k, v in lib.unreadable.items()))
+        # what was found (counts, references, which images match one) and what to do: draw ROIs or analyse
+        dlg = StackStartDialog(stack, self)
+        dlg.exec()
+        stack.delete_replaced_rois = dlg.delete_replaced_rois
+        if dlg.result_choice == "analyse":
+            stack.batch_analysis = True
+            return stack
+        if dlg.result_choice in ("redraw_skipped", "redraw_all"):   # every image finished: draw some again
+            from src.qus.image_loading.image_stack.stack import SKIPPED
+            stack.reopen([i for i, e in enumerate(stack.entries)
+                          if dlg.result_choice == "redraw_all" or e.status == SKIPPED])
+            return stack
+        return stack if dlg.result_choice == "start" else None
+
+    def _ask_about_hand_chosen_references(self, stack) -> None:
+        """An earlier pass chose some images' references by hand (no reference matched them): the log keeps those
+        choices and they are used again without asking. Say so, and offer to choose them again (they are then
+        matched afresh, and asked for when no reference matches)."""
+        from PyQt6.QtWidgets import QMessageBox
+        hand = stack.hand_chosen()
+        if not hand:
+            return
+        names = [stack._key(stack.entries[i].path) for i in hand]
+        refs = {stack.entries[i].reference_label or "; ".join(stack.entries[i].reference) for i in hand}
+        done = sum(stack.entries[i].status == "done" for i in hand)
+        box = QMessageBox(QMessageBox.Icon.Warning, "References chosen by hand earlier",
+                          f"{len(hand)} of the {len(stack)} images use a reference chosen by hand on an earlier pass "
+                          f"(no reference matched their settings). That choice is kept in {stack.log_path.name} and "
+                          "used again unless you choose again now.", parent=self)
+        box.setInformativeText(
+            ("Reference used: " + next(iter(refs)) if len(refs) == 1 else f"{len(refs)} different references.")
+            + (f"\n{done} of these images are done: their ROIs are kept; a new reference applies when they are "
+               "analysed." if done else ""))
+        box.setDetailedText("Images:\n" + "\n".join(names))
+        keep = box.addButton("Keep these references", QMessageBox.ButtonRole.AcceptRole)
+        again = box.addButton("Choose again", QMessageBox.ButtonRole.ActionRole)
+        keep.setObjectName("primary")
+        box.setDefaultButton(keep)
+        from src.qus.image_loading.image_stack.stack_bar import MESSAGE_STYLE
+        box.setStyleSheet(MESSAGE_STYLE)                # dark, readable (the default style left it dim)
         box.exec()
-        if box.clickedButton() is not start:
-            return None
-        return stack
+        if box.clickedButton() is again:
+            stack.forget_hand_choices(hand)
 
     def _on_back_clicked(self) -> None:
         """Handle back button click."""

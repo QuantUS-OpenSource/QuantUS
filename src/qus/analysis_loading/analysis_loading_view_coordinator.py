@@ -120,6 +120,12 @@ class AnalysisLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
         self.setCurrentWidget(self._function_selection_widget)
         self._function_selection_widget.clear_error()
 
+    def set_batch(self, n_images: int) -> None:
+        """Image stack batch analysis: the setup page offers "Run on all n images"."""
+        self._batch_images = n_images
+        if getattr(self, "_setup_page", None) is not None:
+            self._setup_page.set_batch(n_images)
+
     def show_analysis_setup(self, available_functions: Dict, required_params) -> None:
         """Show the analysis setup page (measurement cards + settings panel; replaces the function list and the
         separate parameters page). required_params(functions) -> {function: {setting: default}}."""
@@ -129,6 +135,11 @@ class AnalysisLoadingViewCoordinator(QStackedWidget, BaseViewMixin):
                                                  required_params)
             self._setup_page.run_requested.connect(
                 lambda funcs, params: self._emit_user_action("analysis_setup_run", (list(funcs), dict(params))))
+            self._setup_page.batch_run_requested.connect(
+                lambda funcs, params: self._emit_user_action("analysis_setup_batch_run",
+                                                             (list(funcs), dict(params))))
+            if getattr(self, "_batch_images", 0):
+                self._setup_page.set_batch(self._batch_images)
             self._setup_page.back_requested.connect(self._on_function_selection_back)
             self._setup_page.close_requested.connect(self.close_requested.emit)
             self.addWidget(self._setup_page)

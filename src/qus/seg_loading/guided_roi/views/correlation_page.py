@@ -51,6 +51,7 @@ class CorrelationPage(QWidget):
         self._bmode = bmode_db(ref)
         self._build_ui()
         self._set_custom_defaults()
+        self._recompute_timer.stop()   # filling in the defaults is not an edit (it ran the result a second time)
         if preset in PROBE_PRESETS:
             self._preset.setCurrentText(preset)   # -> _on_preset -> _compute
         else:

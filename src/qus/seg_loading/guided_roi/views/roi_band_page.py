@@ -65,7 +65,7 @@ ROI_TITLE = "Spectra: ROI Average"
 IMAGE_TITLE = "Spectra: Entire Image\n(laterally averaged)"   # right plot before an ROI is drawn
 # ... when the excluded zones are on: averaged only inside the white dashed lines (probe edge / ring-down left out)
 IMAGE_TITLE_ZONES = "Spectra: Inside the Dashed Lines\n(laterally averaged)"
-MAP_CMAP = "turbo"
+MAP_CMAP = SPEC_CMAP     # same colour-blind-safe map as the parametric maps
 OVERLAY_ALPHA = 0.55      # colour overlay on the B-mode (the B-mode stays visible underneath)
 DONT_USE_STYLE = ("QPushButton { color: white; font-weight: bold; background: rgb(170, 45, 45); border-radius: 10px; "
                   "padding: 5px 14px; }")
@@ -170,6 +170,34 @@ class FanRaster:
         """A decimated RF-grid array (or a boolean mask) as the image (masked outside the scan)."""
         v = np.asarray(values)
         return np.ma.masked_array(v.ravel()[self.index], mask=self.outside)
+
+
+_RASTERS: "OrderedDict" = None
+_RASTERS_LOCK = threading.Lock()
+
+
+def fan_raster(axial_mm, lateral_mm, step: int) -> FanRaster:
+    """FanRaster for this geometry, built once per geometry and step and kept for the next screens (the last few):
+    the images of a stack share their scan geometry, so only the first one pays for the lookup. Thread-safe (the
+    stack precompute builds it in the background)."""
+    global _RASTERS
+    import hashlib
+    from collections import OrderedDict
+    ax, lat = np.ascontiguousarray(axial_mm, dtype=float), np.ascontiguousarray(lateral_mm, dtype=float)
+    key = (ax.shape, int(step), hashlib.sha1(ax.tobytes()).hexdigest(), hashlib.sha1(lat.tobytes()).hexdigest())
+    with _RASTERS_LOCK:
+        if _RASTERS is None:
+            _RASTERS = OrderedDict()
+        r = _RASTERS.get(key)
+        if r is not None:
+            _RASTERS.move_to_end(key)
+            return r
+    r = FanRaster(ax, lat, step)
+    with _RASTERS_LOCK:
+        _RASTERS[key] = r
+        while len(_RASTERS) > 4:
+            _RASTERS.popitem(last=False)
+    return r
 
 
 class FrameStrip(QWidget):
@@ -1826,6 +1854,8 @@ class RoiBandPage(QWidget):
         self._load_label.setText(f"{self._load_text} ({min(k + 1, n)} of {n} frames)  ({k / n:.0%})")
 
     def _finish_loading(self) -> None:
+        if getattr(self, "_pending_saved", None):
+            QTimer.singleShot(0, self._apply_saved_roi)     # an image stack's saved ROI (show_saved_roi)
         if self._loading:
             self._loading = False
             self._main_stack.setCurrentIndex(1)
@@ -1870,10 +1900,11 @@ class RoiBandPage(QWidget):
 
     # ------------------------------------------------------------------ figure layout
     def _raster(self) -> "FanRaster":
-        """The B-mode's image lookup (FanRaster) for this geometry and display step (built once, ~0.3 s)."""
+        """The B-mode's image lookup (FanRaster) for this geometry and display step (built once, 1-2.5 s; shared
+        by every screen with the same geometry, e.g. the images of a stack: fan_raster)."""
         d = self._display_step()
         if getattr(self, "_raster_obj", None) is None or self._raster_step != d:
-            self._raster_obj, self._raster_step = FanRaster(self._axial, self._lateral, d), d
+            self._raster_obj, self._raster_step = fan_raster(self._axial, self._lateral, d), d
         return self._raster_obj
 
     def _set_bmode_values(self, values_d) -> None:
@@ -3035,7 +3066,8 @@ class RoiBandPage(QWidget):
     def _fan_active(self) -> bool:
         return (getattr(self, "_fan_handles", None) is not None and is_curvilinear(self._image)
                 and self._roi_extents is not None and not is_shape_spec(self._roi_extents)
-                and self._tool() == "box" and self._selector_allowed() and self._intersect is not None)
+                and self._tool() == "box" and self._selector_allowed() and self._intersect is not None
+                and not self._redrawing())                 # Redraw ROI: no handles until the new ROI is drawn
 
     def _fan_rl(self) -> tuple:
         roi = sector_roi_from_box(self._axial, self._lateral, *self._roi_extents)
@@ -3598,6 +3630,9 @@ class RoiBandPage(QWidget):
         """A new ROI is being drawn: the old one's outline (and its windows) disappear meanwhile."""
         if getattr(self, "_shape_handle", None) is not None:
             self._shape_handle.set_data([], [])
+        if getattr(self, "_fan_handles", None) is not None:   # the old fan's handles (top / bottom / sides, centre)
+            self._fan_handles.set_data([], [])
+            self._fan_centre.set_data([], [])
         if getattr(self, "_outline", None) is not None:
             self._outline.set_data([], [])
         self._canvas.draw_idle()
@@ -3902,7 +3937,10 @@ class RoiBandPage(QWidget):
                                         label=f"Probe edge / ring-down: reference differs > {zones.edge_db:g} dB "
                                              "(kept out of ROIs)")
         self._draw_capsule(ax)                         # liver capsule and the ROI upper limit below it
-        not_red = ~checked | usable | (zone if zone is not None else False)   # red: checked, not usable, not in a zone
+        # red: checked and failing the power check, whether or not the edge / ring-down zones are on (a zone is
+        # outlined, dashed, on top; ROIs are kept out of it either way)
+        power_ok = usable if zone is None else checked_masks(s, inter.usable_both_2d, self._axial.shape, d)[1]
+        not_red = ~checked | power_ok
         self._usable_artists = [ax.imshow(self._mask_rgba(rast.image(~not_red), UNUSABLE, 0.25), **img_kw)]
         for art in self._usable_artists:
             art.set_visible(self._show_usable.isChecked())
@@ -4070,7 +4108,7 @@ class RoiBandPage(QWidget):
 
     def _draw_overlay(self, ax) -> None:
         """Colour overlay of the first-pass blocks on the B-mode (guide for drawing the ROI): signal power or
-        shared bandwidth (one at a time) in turbo, with a colour bar right of the image."""
+        shared bandwidth (one at a time) in MAP_CMAP, with a colour bar right of the image."""
         power, bw = self._ov_power.isChecked(), self._ov_bw.isChecked()
         if not (power or bw):                        # B-mode only: its own gray scale in the same place
             cbar = self._fig.colorbar(self._bmode_mesh, cax=ax.inset_axes([1.02, 0.0, 0.02, 1.0]))
@@ -4498,11 +4536,64 @@ class RoiBandPage(QWidget):
     def _on_accept(self) -> None:
         if not self.isVisible() or not self._accept_button.isEnabled():
             return
-        roi = self._roi
-        if roi is None or roi.band is None:
+        if self._roi is None or self._roi.band is None:
             self._error.setText("Draw an ROI with power-check blocks inside it first.")
             self._error.show()
             return
+        path = self._save_roi()
+        if not path:
+            return
+        self._accept_button.setEnabled(False)   # one accept per visit (loading opens the preview)
+        self.accepted.emit({"seg_path": str(path), "roi": self._roi, "intersect": self._intersect,
+                            "seg_type": GUIDED_ROI})
+
+    def show_saved_roi(self, path) -> None:
+        """Image stack, an image already done: its saved ROI is drawn again (once the screen has loaded), and counts
+        as saved (going on does not save it again unless it is changed)."""
+        self._pending_saved = str(path)
+        if not self._loading and self._intersect is not None:
+            self._apply_saved_roi()
+
+    def _apply_saved_roi(self) -> None:
+        path, self._pending_saved = getattr(self, "_pending_saved", None), None
+        if not path or self._intersect is None:
+            return
+        import pickle
+        try:
+            with open(path, "rb") as f:
+                info = pickle.load(f)
+        except Exception as e:
+            self._roi_box.setText(f"<span style='color:{UNUSABLE}'>Could not open the saved ROI: {e}</span>")
+            return
+        ext = info.get("Guided ROI Extents")
+        if ext is None and info.get("ROI Outline mm") is not None:          # saved before the extents were kept
+            xs, zs = info["ROI Outline mm"]
+            ext = ("shape", tuple(float(v) for v in xs), tuple(float(v) for v in zs))
+        if ext is None:
+            boxes = [r.get("box_mm") for r in (info.get("Frame ROIs") or {}).values() if r.get("box_mm")]
+            ext = tuple(boxes[0]) if boxes else None
+        if ext is None:
+            self._roi_box.setText("The saved ROI could not be shown here (an older file); it is still logged.")
+            return
+        self._roi_extents = tuple(ext)
+        self._user_roi_edit = True
+        self._evaluate_roi()
+        self._canvas.draw_idle()
+        self._saved_roi, self._saved_path = self._roi, str(path)
+
+    def save_roi_for_stack(self):
+        """Image stack, going to another image: the ROI drawn here counts as accepted. Saves it as Accept does
+        (same questions when a check fails) unless this very ROI is already saved. Returns the ROI file's path,
+        None if no ROI is drawn (nothing to save), or False if a question was answered No (stay on this image)."""
+        if self._intersect is None or self._roi is None or self._roi.band is None:
+            return None
+        if self._roi is getattr(self, "_saved_roi", None) and getattr(self, "_saved_path", None):
+            return self._saved_path
+        return self._save_roi() or False
+
+    def _save_roi(self):
+        """Check the drawn ROI (asking when a check fails) and save it: its path, or None (declined / failed)."""
+        roi = self._roi
         b = roi.band
         if not band_passes(b, self._min_bw.value()):
             answer = QMessageBox.question(
@@ -4585,6 +4676,9 @@ class RoiBandPage(QWidget):
                         [tuple(round(v, 2) for v in pt) for pt in pts]
                     for f, pts in sorted(self._erased.items()) if pts},
                 "Vessel Dark Threshold dB": self._vessel_db(),
+                # the screen's own ROI (box mm (x0, x1, z0, z1) or ("shape", x mm, z mm)): shown again when the
+                # image is opened later in a stack (show_saved_roi)
+                "Guided ROI Extents": self._roi_extents,
                 "Vessel Line Filter mm (length x width)": ((round(self._bm.length_mm, 3), round(self._bm.width_mm, 3))
                                                            if self._bm is not None else None),
                 **self._auto_save_info(),
@@ -4594,11 +4688,10 @@ class RoiBandPage(QWidget):
         except Exception as e:
             self._error.setText(f"Could not save the ROI: {e}")
             self._error.show()
-            return
+            return None
         self._error.hide()
-        self._accept_button.setEnabled(False)   # one accept per visit (loading opens the preview)
-        self.accepted.emit({"seg_path": str(path), "roi": roi, "intersect": self._intersect,
-                            "seg_type": GUIDED_ROI})
+        self._saved_roi, self._saved_path = roi, str(path)
+        return str(path)
 
     def showEvent(self, event) -> None:
         """Coming back (e.g. from the preview): the current ROI can be accepted again."""

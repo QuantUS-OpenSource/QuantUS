@@ -18,7 +18,8 @@ LOADING_TITLE = "Computing Window Sizes and Power Spectra"
 STARTING_TEXT = "Computing starting parameters..."   # correlation lengths etc., before the power spectra (no bar)
 USABLE = "#ff4fd8"      # usable in sample and reference / shared band
 UNUSABLE = "#ff3b3b"    # not usable / unusable rows
-SPEC_CMAP = "turbo"      # spectra (power vs frequency vs depth) colour map
+# spectra (power vs frequency vs depth) and power / bandwidth maps: the parametric maps' colour-blind-safe map
+from engines.qus.quantus.visualizations.paramap.display import COLORMAP as SPEC_CMAP  # noqa: E402
 REGION = "#7cd992"      # measured region on the reference
 
 SIDEBAR_WIDTH = 340

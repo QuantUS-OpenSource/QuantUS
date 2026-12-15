@@ -36,7 +36,10 @@ from engines.qus.quantus.seg_loading.power_spectrum_mtm import (
     METHOD_LABELS, METHODS, add_frames_from_image, compare_acquisitions, power_spectral_estimation_from_image,
     recombine_frames, union_roi,
 )
-from engines.qus.quantus.analysis.paramap.precomputed import PrecomputedSpectra
+from src.qus.config_loading.measured_config import (
+    MeasuredSettings, compute_measured, frame_roi, frames_first_pass_band, frames_with_own_roi,
+    lat_window_lines, measured_config_params, measured_inputs, sample_frames,
+)
 from src.qus.seg_loading.guided_roi.windows import seg_bounding_roi
 from src.qus.seg_loading.guided_roi import MEASURED_FROM_DATA
 from src.qus.seg_loading.guided_roi.probe import detect_probe_preset, known_spectral_nulls
@@ -91,37 +94,15 @@ class SnapSpinBox(QDoubleSpinBox):
         self.setValue(min(max(target, self.minimum()), self.maximum()))
 
 
-def _seg_mask_roi(seg_data, axial, lateral):
-    """A ShapeROI of a 2D segmentation mask on the RF grid (a drawn ROI loaded from its file), or None if there is
-    no such mask or it is just a block of rows x lines (then the A-line / depth range is the same thing)."""
-    from engines.qus.quantus.seg_loading.correlation_length.roi import ShapeROI, mask_outline
-    mask = getattr(seg_data, "seg_mask", None)
-    if mask is None:
-        return None
-    mask = np.asarray(mask, bool)
-    if mask.ndim != 2 or mask.shape != np.asarray(axial).shape or not mask.any():
-        return None
-    r, c = np.nonzero(mask)
-    if mask[r.min():r.max() + 1, c.min():c.max() + 1].all():
-        return None
-    lines = mask_outline(mask, axial, lateral)
-    if not lines:
-        return None
-    o = max(lines, key=len)
-    return ShapeROI(rows=(int(r.min()), int(r.max())), lines=(int(c.min()), int(c.max())), x_mm=o[:, 0],
-                    z_mm=o[:, 1], depth_range_mm=(float(o[:, 1].min()), float(o[:, 1].max())), rf_mask=mask)
+# (ROI / frames / compute / config helpers: src/qus/config_loading/measured_config.py, shared with the
+# image stack batch analysis)
 
 
-def _roi_info_positions(image_data, roi_info):
-    """ROI file frames (saved as original cine numbers) -> positions among the frames the image holds. A file
-    whose shown frame was excluded keeps its frame list (the frames still held)."""
-    if not roi_info:
-        return roi_info
-    from engines.qus.quantus.image_loading.frame_selection import roi_frames_to_positions
-    try:
-        return roi_frames_to_positions(image_data, roi_info)
-    except ValueError:
-        return roi_frames_to_positions(image_data, {k: v for k, v in roi_info.items() if k != "Frame"})
+def measured_inputs_of(page):
+    """The page's current ROI / frames / band as MeasuredInputs (frames: those to compute now)."""
+    from src.qus.config_loading.measured_config import MeasuredInputs
+    return MeasuredInputs(info=page._info, frames=list(page._frames), axial=page._axial, lateral=page._lateral,
+                          roi=page._roi, band=page._band, frame_rois=page._frame_rois)
 
 
 class SpectralEstimationPage(QWidget):
@@ -134,37 +115,19 @@ class SpectralEstimationPage(QWidget):
     def __init__(self, image_data, roi_info: Optional[dict], parent: Optional[QWidget] = None, seg_data=None):
         super().__init__(parent)
         self._image = image_data
-        roi_info = _roi_info_positions(image_data, roi_info)                  # saved cine numbers -> frames held
+        inputs = measured_inputs(image_data, roi_info, seg_data)
+        roi_info = inputs.info                                              # saved cine numbers -> frames held
         self._info = roi_info
-        self._numbers = frame_numbers(image_data)                             # original cine number of each frame
-        self._frames = self._sample_frames(image_data, roi_info, seg_data)   # cine frames to check, 0-based
+        self._numbers = frame_numbers(image_data)                           # original cine number of each frame
+        self._frames = inputs.frames                                        # cine frames to check, 0-based
         rf_all = np.asarray(image_data.rf_data)
         rf = rf_all[self._frames[0]] if rf_all.ndim == 3 else first_frame(rf_all)
-        self._axial, self._lateral = positions_from_image(image_data, *rf.shape)
+        self._axial, self._lateral = inputs.axial, inputs.lateral
         self._bmode = bmode_db(rf)
-        self._roi = None
-        self._band = None         # (fLow, fHigh) MHz first-pass band of the ROI (saved, or computed)
-        if roi_info is not None:
-            if roi_info.get("ROI Outline mm") is not None:      # drawn by points / freehand: the shape itself
-                self._roi = shape_roi(self._axial, self._lateral, *roi_info["ROI Outline mm"])
-            else:
-                self._roi = sector_roi_from_rows_lines(self._axial, self._lateral, roi_info["RF Rows"],
-                                                       roi_info["RF Lines"])
-            band = self._frames_first_pass_band(roi_info, self._frames)
-            if valid_band(band):   # a reversed / missing band (no shared band) is recomputed in the ROI
-                self._band = tuple(float(v) for v in band)
-        else:
-            self._roi = _seg_mask_roi(seg_data, self._axial, self._lateral)   # the segmentation's own shape
-            box = seg_bounding_roi(seg_data, rf.shape) if self._roi is None else None   # r0, r1, c0, c1 (half-open)
-            if box is not None:
-                r0, r1, c0, c1 = box
-                self._roi = sector_roi_from_rows_lines(self._axial, self._lateral, (r0, r1 - 1), (c0, c1 - 1))
+        self._roi = inputs.roi
+        self._band = inputs.band  # (fLow, fHigh) MHz first-pass band of the ROI (saved, or computed)
         # Automatic ROI: each chosen frame has its own ROI; the grid / reference cover all of them
-        self._frame_rois = None
-        own = self._frames_with_own_roi()
-        if roi_info is not None and own and any(f in own for f in self._frames):
-            self._frame_rois = {f: self._frame_roi(f) for f in self._frames if f in own}
-            self._roi = union_roi(self._axial, self._lateral, list(self._frame_rois.values()))
+        self._frame_rois = inputs.frame_rois
         self._result = None
         self._keep: list = []      # per result frame: used in the combined band
         self._view = None          # None: all used frames combined; k: the k-th result frame alone
@@ -179,28 +142,11 @@ class SpectralEstimationPage(QWidget):
 
     @staticmethod
     def _sample_frames(image_data, roi_info, seg_data) -> list:
-        """Cine frames to check (0-based): the frames chosen in Guided ROI ("Frames"), else the
-        segmentation's frame, else the saved / first frame. Stills: [0]."""
-        rf = np.asarray(image_data.rf_data)
-        n = rf.shape[0] if rf.ndim == 3 else 1
-        frames = list((roi_info or {}).get("Frames") or [])
-        if not frames and roi_info is not None and roi_info.get("Frame") is not None:
-            frames = [roi_info["Frame"]]
-        if not frames and seg_data is not None and getattr(seg_data, "frame", None) is not None:
-            frames = [seg_data.frame]
-        frames = sorted({int(f) for f in frames if 0 <= int(f) < n})
-        return frames or [0]
+        return sample_frames(image_data, roi_info, seg_data)
 
     @staticmethod
     def _frames_first_pass_band(roi_info: dict, frames: list):
-        """First-pass band for choosing NW: the band shared by the chosen frames' first-pass checks
-        (Guided ROI "Frame Checks": highest low edge, lowest high edge), else the saved "Band MHz"."""
-        checks = roi_info.get("Frame Checks") or {}
-        los = [checks[f]["lo"] for f in frames if f in checks and checks[f].get("lo") is not None]
-        his = [checks[f]["hi"] for f in frames if f in checks and checks[f].get("hi") is not None]
-        if len(frames) > 1 and los and his and valid_band((max(los), min(his))):
-            return max(los), min(his)
-        return roi_info.get("Band MHz")
+        return frames_first_pass_band(roi_info, frames)
 
     def _frames_text(self) -> str:
         """Frames as shown in the GUI (original cine numbers), shortened to ranges: 1, 5-7, 13."""
@@ -660,16 +606,11 @@ class SpectralEstimationPage(QWidget):
 
     def _frames_with_own_roi(self) -> set:
         """Frames the ROI file gives their own ROI: a box ("Frame ROIs") or a drawn shape ("Frame ROI Shapes")."""
-        info = self._info or {}
-        return set((info.get("Frame ROIs") or {}).keys()) | set((info.get("Frame ROI Shapes") or {}).keys())
+        return frames_with_own_roi(self._info)
 
     def _frame_roi(self, f: int):
         """Frame f's own ROI from the file: a drawn shape (its windows: those entirely inside it) or a box."""
-        info = self._info or {}
-        shapes = info.get("Frame ROI Shapes") or {}
-        if f in shapes:
-            return shape_roi(self._axial, self._lateral, *shapes[f]["outline_mm"])
-        return sector_roi_from_box(self._axial, self._lateral, *info["Frame ROIs"][f]["box_mm"])
+        return frame_roi(self._axial, self._lateral, self._info or {}, f)
 
     def _show_roi_label(self) -> None:
         l1, l2 = self._roi.lines
@@ -705,30 +646,18 @@ class SpectralEstimationPage(QWidget):
             self._error.setText("Avoid frequencies: numbers in MHz, separated by commas.")
             self._error.show()
             return
-        band = self._band
-        ckw = dict(window_length_mm=self._win_len.value(), window_width_mm=self._win_wid.value(),
-                   threshold=self._threshold.value(), ax_window_factor=self._ax_factor.value(),
-                   lat_window_factor=self._lat_factor.value())
-        kw = dict(kappa=self._kappa.value(), avoid_freq=avoid, min_overlap_ax=self._ov_ax.value() / 100,
-                  min_overlap_lat=self._ov_lat.value() / 100,
-                  trim_to_common=self._needs_trim() and self._trim.isChecked(),
-                  sample_frames=list(self._frames), n_workers=n_workers(), frame_rois=self._frame_rois,
-                  method=self._method_key(), full_windows=True)   # windows entirely inside each frame's ROI
-        roi = self._roi
+        settings = self.measured_settings(avoid)
+        trim = self._needs_trim() and self._trim.isChecked()
         if self._result is not None and len(self._result.frames) > 1 and any(self._keep):
             # recompute with the frames in use (left-out frames stay out, added frames stay in)
             self._frames = [f for f, k in zip(self._result.frames, self._keep) if k]
-            kw["sample_frames"] = list(self._frames)
+        inputs = measured_inputs_of(self)
 
         def work(report):
-            roi_band = band
-            if roi_band is None:   # not saved with the ROI: first-pass band in this ROI first
-                roi_band = first_pass_band_for_roi(self._image, roi, ckw,
-                                                   report=lambda f, m: report(0.1 * f, m))
-                self._band = roi_band
-            return power_spectral_estimation_from_image(self._image, roi, roi_band_mhz=roi_band, correlation_kwargs=ckw,
-                                                        progress=lambda f, m: report(0.1 + 0.9 * f, m)
-                                                        if band is None else report(f, m), **kw)
+            result, band = compute_measured(self._image, inputs, settings, n_workers=n_workers(),
+                                            progress=report, trim=trim)
+            self._band = band
+            return result
 
         self._result = None
         self._error.hide()
@@ -1476,40 +1405,28 @@ class SpectralEstimationPage(QWidget):
             self._error.show()
 
     # ------------------------------------------------------------------ accept
+    def measured_settings(self, avoid: Optional[tuple] = None) -> MeasuredSettings:
+        """The settings on the page (the image stack batch analysis repeats them on every image)."""
+        return MeasuredSettings(
+            window_length_mm=self._win_len.value(), window_width_mm=self._win_wid.value(),
+            threshold=self._threshold.value(), ax_window_factor=self._ax_factor.value(),
+            lat_window_factor=self._lat_factor.value(), kappa=self._kappa.value(),
+            avoid_freq=tuple(avoid if avoid is not None else self._avoid_freqs()),
+            overlap_ax=self._ov_ax.value() / 100, overlap_lat=self._ov_lat.value() / 100,
+            method=self._method_key(), window_thresh=self._win_thresh.value() / 100,
+            trim="auto")
+
     def config_params(self) -> dict:
-        """Custom config parameters from the result (custom config loader format)."""
+        """Custom config parameters from the result (custom config loader format), plus "measured_settings": the
+        page's settings (popped before the config is loaded; kept for the image stack batch analysis)."""
         r = self._result
-        lo, hi = self._chosen_band()
-        fs_hz = int(round(r.parameters.fs_mhz * 1e6))
-        return {
-            "transducer_freq_band": [0, fs_hz // 2],
-            "analysis_freq_band": [int(round(lo * 1e6)), int(round(hi * 1e6))],
-            "center_frequency": int(round((lo + hi) / 2 * 1e6)),
-            "sampling_frequency": fs_hz,
-            "ax_win_size": float(r.ax_window_mm),
-            # Lateral size in A-lines, not mm: the analysis would convert mm with image_data.lateral_res,
-            # which for a curvilinear probe is the line spacing at the middle of the image depth, not in
-            # the ROI. The mean spacing over the ROI's window rows (what the spectra used) gives the
-            # count at the ROI; for a linear array it equals the pitch, so nothing changes there.
-            "lat_win_size": float(self._lat_window_lines()),
-            "ax_win_size_units": "mm",
-            "lat_win_size_units": "A-Lines",
-            "window_thresh": float(self._win_thresh.value() / 100),
-            "axial_overlap": float(self._ov_ax.value() / 100),
-            "lateral_overlap": float(self._ov_lat.value() / 100),
-            "speed_of_sound": 1540.0,
-            # the spectra computed here: the analysis uses their windows and spectra (computed once)
-            "precomputed_spectra": PrecomputedSpectra(
-                estimate=r, frames=[f for f, keep in zip(r.frames, self._keep) if keep] or list(r.frames),
-                method=getattr(r, "method", "multitaper")),
-        }
+        params = measured_config_params(r, self.measured_settings(), band_mhz=self._chosen_band(),
+                                        frames_used=[f for f, keep in zip(r.frames, self._keep) if keep])
+        params["measured_settings"] = self.measured_settings().as_dict()
+        return params
 
     def _lat_window_lines(self) -> int:
-        """Lateral window in A-lines: lateral window mm / mean A-line spacing over the ROI's window rows
-        (curvilinear arrays: the spacing grows with depth, so this is the count at the ROI's middle)."""
-        r = self._result
-        spacing = float(np.mean(r.grid.delta_lats))
-        return max(1, int(round(float(r.lat_window_mm) / spacing)))
+        return lat_window_lines(self._result)
 
     def _on_accept(self) -> None:
         if self._result is None:

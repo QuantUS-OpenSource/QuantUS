@@ -1,5 +1,5 @@
 """Bar shown above the cine frame selection and ROI pages while going through an image stack: which image this is,
-its reference, how many are done / skipped / left, and Previous / Skip / Images... / Leave stack.
+its reference, how many are done / skipped / left, back / forward arrows and Skip / Images... / Leave stack.
 ReferenceChoiceDialog / resolve_reference: an image with no matching reference gets one chosen by hand (or is
 skipped) when it is reached."""
 
@@ -26,6 +26,7 @@ QLabel {{ color: white; background: transparent; }}
 QPushButton {{ color: white; font-size: 13px; background: rgb(70, 70, 70); border-radius: 8px; padding: 5px 12px; }}
 QPushButton:hover {{ background: rgb(95, 95, 95); }}
 QPushButton:disabled {{ color: rgb(140, 140, 140); background: rgb(55, 55, 55); }}
+QPushButton#navArrow {{ font-size: 22px; font-weight: bold; padding: 0px 12px 3px 12px; }}
 """
 
 
@@ -67,10 +68,265 @@ class StackListDialog(QDialog):
         self.accept()
 
 
+START_STYLE = f"""
+QDialog {{ background: rgb(36, 36, 40); }}
+QLabel {{ color: white; background: transparent; font-size: 15px; }}
+QLabel#title {{ font-size: 21px; font-weight: 600; }}
+QLabel#path, QLabel#hint {{ color: #bdbdbd; font-size: 13px; }}
+QLabel#section {{ color: #bdbdbd; font-size: 13px; font-weight: 600; letter-spacing: 1px; }}
+QFrame#tile {{ background: rgb(50, 50, 56); border-radius: 10px; }}
+QLabel#tileNumber {{ font-size: 28px; font-weight: 600; }}
+QLabel#tileLabel {{ color: #bdbdbd; font-size: 13px; }}
+QPushButton {{ color: white; font-size: 15px; background: rgb(70, 70, 70); border-radius: 8px; padding: 9px 20px; }}
+QPushButton:hover {{ background: rgb(95, 95, 95); }}
+QPushButton#primary {{ background: {ACCENT}; font-weight: 600; }}
+QPushButton#primary:hover {{ background: rgb(115, 70, 255); }}
+"""
+OK_COLOUR = "#3ddc84"
+WARN_COLOUR = "#ffb347"
+
+
+def _differing_settings(entries) -> list:
+    """[(setting, number of images, 'image x, reference y' of the first such image)] that kept the closest
+    reference from matching, most common first. Parsed from StackEntry.reference_problem ('... differs in:
+    probe: image x, reference y; tgc: ...'); split at the known setting names, since values can hold '; '."""
+    import re
+    from .reference_match import CLARIUS_COMPARED_SETTINGS
+    keys = sorted(CLARIUS_COMPARED_SETTINGS, key=len, reverse=True)
+    pattern = re.compile(r"(?:^|; )(" + "|".join(re.escape(k) for k in keys) + r"): (?=image )")
+    found = {}
+    for e in entries:
+        _, _, rest = (e.reference_problem or "").partition("differs in: ")
+        hits = list(pattern.finditer(rest))
+        for m, nxt in zip(hits, hits[1:] + [None]):
+            value = rest[m.end():nxt.start() if nxt else len(rest)].strip()
+            n, first = found.get(m.group(1), (0, value))
+            found[m.group(1)] = (n + 1, first)
+    return sorted(((k, n, v) for k, (n, v) in found.items()), key=lambda t: -t[1])
+
+
+def _short_path(path, root) -> str:
+    """path relative to root if inside it, else its last two folders."""
+    from pathlib import Path
+    p = Path(str(path))
+    try:
+        return str(p.resolve().relative_to(Path(str(root)).resolve())) or "."
+    except ValueError:
+        return str(Path(*p.parts[-2:])) if len(p.parts) >= 2 else str(p)
+
+
+def _reference_folders(sets, root, shown: int = 8) -> str:
+    """The reference set folders, one line per parent folder: 'parent: set, set, ... (N captures)'."""
+    if not sets:
+        return "none found"
+    groups = {}
+    for st in sets:
+        groups.setdefault(os.path.dirname(str(st.folder)), []).append(st)
+    lines = []
+    for parent, members in groups.items():
+        names = [os.path.basename(str(m.folder)) for m in members]
+        listed = ", ".join(names[:shown]) + (f" and {len(names) - shown} more" if len(names) > shown else "")
+        n = sum(len(m.captures) for m in members)
+        lines.append(f"{_short_path(parent, root)}:  {listed}  ({n} capture{'s' if n != 1 else ''})")
+    return "\n".join(lines)
+
+
+class StackStartDialog(QDialog):
+    """Shown when an image stack is opened: which images were matched to a reference (by the rf.yml settings),
+    and the ROI progress from the stack's log. When every image is finished it offers the batch analysis.
+    result_choice: 'start' (draw the remaining ROIs), 'analyse' (batch analysis of the done images), and once every
+    image is finished 'redraw_skipped' (draw the skipped ones) or 'redraw_all' (every image again); None: cancelled."""
+
+    def __init__(self, stack: ImageStack, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.result_choice: Optional[str] = None
+        c = stack.counts()
+        todo = [e for e in stack.entries if e.status == PENDING]
+        lib = stack.library
+        all_finished = not todo
+
+        self.setWindowTitle("Image stack")
+        self.setMinimumWidth(660)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 24, 28, 22)
+        lay.setSpacing(14)
+
+        title = QLabel(f"Image stack: {os.path.basename(str(stack.folder))}")
+        title.setObjectName("title")
+        lay.addWidget(title)
+        path = QLabel(str(stack.folder))
+        path.setObjectName("path")
+        path.setWordWrap(True)
+        lay.addWidget(path)
+
+        if lib is not None and not all_finished:
+            self._reference_summary(lay, stack, lib)
+            if c[DONE] or c[SKIPPED]:     # a stack started before: its log says how far it got
+                rois = self._wrapped(f"ROIs so far ({stack.log_path.name}): {c[DONE]} drawn, {c[SKIPPED]} skipped, "
+                                     f"{len(todo)} left to draw."
+                                     + (" You can analyse the drawn ones now and draw the rest later."
+                                        if c[DONE] else ""))
+                rois.setObjectName("hint")
+                lay.addWidget(rois)
+        elif all_finished:
+            self._tiles(lay, ((len(stack), "images", "white"), (c[DONE], "with an ROI", STATUS_COLOUR[DONE]),
+                              (c[SKIPPED], "skipped", STATUS_COLOUR[SKIPPED])))
+            if c[DONE]:
+                lay.addWidget(self._wrapped(
+                    "Every image has an ROI or was skipped. Analyse them: choose the config and measurements on the "
+                    "first image with an ROI, then they run on every image with an ROI."))
+            else:
+                lay.addWidget(self._wrapped("Every image was skipped: draw their ROIs to analyse them."))
+            hint = self._wrapped(("Draw the skipped ones, or redraw every ROI: each image" if c[SKIPPED] else
+                                  "Redraw every ROI: each image")
+                                 + " opens with its earlier ROI (if it has one) to keep or change, and going on to "
+                                 "the next image saves it. To redo just one ROI, open that image on its own.")
+            hint.setObjectName("hint")
+            lay.addWidget(hint)
+
+        # images with an ROI file logged may get a new one (redrawn, or changed on going back): bin the old file?
+        self.replace_box = None
+        if any(e.roi_file for e in stack.entries):
+            from PyQt6.QtWidgets import QCheckBox
+            self.replace_box = QCheckBox("When an image gets a new ROI, move its earlier ROI file to the Recycle Bin")
+            self.replace_box.setToolTip(
+                "Only ROI files QuantUS named itself (GuidedROI_ / AutomaticROI_ / ManualROI_<date>-<time>.pkl, and "
+                "the .mat saved with it) are moved,\nand only if no other image uses them. Files you loaded or "
+                "named yourself are kept. Restore them from the Recycle Bin if needed.")
+            lay.addWidget(self.replace_box)
+
+        lay.addSpacing(6)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        if all_finished:
+            if c[SKIPPED]:
+                skipped = QPushButton(f"Draw the {c[SKIPPED]} skipped")
+                skipped.clicked.connect(lambda: self._choose("redraw_skipped"))
+                row.addWidget(skipped)
+                if not c[DONE]:
+                    skipped.setObjectName("primary")
+                    skipped.setDefault(True)
+            if c[DONE]:
+                redraw = QPushButton(f"Redraw all {len(stack)}")
+                redraw.clicked.connect(lambda: self._choose("redraw_all"))
+                row.addWidget(redraw)
+        if c[DONE]:
+            analyse = QPushButton(f"Analyse the {c[DONE]} done" if not all_finished
+                                  else f"Analyse the {c[DONE]} images")
+            analyse.clicked.connect(lambda: self._choose("analyse"))
+            row.addWidget(analyse)
+            if all_finished:
+                analyse.setObjectName("primary")
+                analyse.setDefault(True)
+        if not all_finished:
+            start = QPushButton(f"Start drawing ROIs ({len(todo)})")
+            start.setObjectName("primary")
+            start.setDefault(True)
+            start.clicked.connect(lambda: self._choose("start"))
+            row.addWidget(start)
+        lay.addLayout(row)
+        self.setStyleSheet(START_STYLE)
+
+    def _tiles(self, lay, tiles) -> None:
+        """A row of big-number tiles: (number, label, colour)."""
+        from PyQt6.QtWidgets import QFrame, QGridLayout
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        for col, (n, label, colour) in enumerate(tiles):
+            tile = QFrame()
+            tile.setObjectName("tile")
+            t = QVBoxLayout(tile)
+            t.setContentsMargins(14, 10, 14, 10)
+            num = QLabel(str(n))
+            num.setObjectName("tileNumber")
+            num.setStyleSheet(f"color: {colour if n else '#8a8a8a'};")
+            lab = QLabel(label)
+            lab.setObjectName("tileLabel")
+            lab.setWordWrap(True)
+            t.addWidget(num)
+            t.addWidget(lab)
+            grid.addWidget(tile, 0, col)
+        lay.addLayout(grid)
+
+    def _reference_summary(self, lay, stack: ImageStack, lib) -> None:
+        """Tiles (images, reference sets, matched, not matched), where the references are, and why images
+        did not match."""
+        from PyQt6.QtWidgets import QFrame
+        entries = stack.entries
+        unmatched = [e for e in entries if not e.reference]
+        by_hand = sum(e.reference_by == BY_USER for e in entries if e.reference)
+        matched = len(entries) - len(unmatched)
+        self._tiles(lay, ((len(entries), "images", "white"),
+                          (len(lib.sets), "reference sets", "white"),
+                          (matched, "matched" + (f" ({by_hand} chosen by hand)" if by_hand else ""),
+                           OK_COLOUR),
+                          (len(unmatched), "no match", WARN_COLOUR)))
+
+        refs = self._wrapped(_reference_folders(lib.sets, stack.folder))
+        refs.setObjectName("hint")
+        refs.setToolTip("\n".join(f"{s.folder}  ({len(s.captures)} captures)" for s in lib.sets))
+        lay.addWidget(refs)
+
+        if not unmatched:
+            head = f"✓  Every image has a reference with matching settings."
+            body = "Each image uses the matching reference set nearest to it in the folders."
+            colour = OK_COLOUR
+        else:
+            head = (f"⚠  None of the {len(entries)} images match a reference's settings." if not matched else
+                    f"⚠  {len(unmatched)} of the {len(entries)} images have no reference with matching settings.")
+            diff = _differing_settings(unmatched)
+            body = ""
+            if diff:
+                body = "Settings that differ from the closest reference:\n" + "\n".join(
+                    f"  •  {k}: {v}" + (f"  ({n} of {len(unmatched)} images)" if n != len(unmatched) else "")
+                    for k, n, v in diff[:5])
+                if len(diff) > 5:
+                    body += f"\n  •  and {len(diff) - 5} more"
+                body += "\n\n"
+            body += "When you reach one of these images you'll be asked to choose a reference by hand or skip it."
+            colour = WARN_COLOUR
+        note = QFrame()
+        note.setObjectName("note")
+        note.setStyleSheet(f"QFrame#note {{ background: rgb(50, 50, 56); border-radius: 10px; "
+                           f"border-left: 4px solid {colour}; }}")
+        n_lay = QVBoxLayout(note)
+        n_lay.setContentsMargins(16, 12, 16, 12)
+        h = self._wrapped(head)
+        h.setStyleSheet(f"color: {colour}; font-weight: 600;")
+        n_lay.addWidget(h)
+        n_lay.addWidget(self._wrapped(body))
+        lay.addWidget(note)
+        if lib.unreadable:
+            bad = self._wrapped(f"{len(lib.unreadable)} reference capture(s) could not be read and are not used: "
+                                + "; ".join(f"{os.path.basename(k)} ({v})" for k, v in
+                                            list(lib.unreadable.items())[:3])
+                                + (" ..." if len(lib.unreadable) > 3 else ""))
+            bad.setObjectName("hint")
+            lay.addWidget(bad)
+
+    @staticmethod
+    def _wrapped(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setWordWrap(True)
+        return lab
+
+    @property
+    def delete_replaced_rois(self) -> bool:
+        return self.replace_box is not None and self.replace_box.isChecked()
+
+    def _choose(self, choice: str) -> None:
+        self.result_choice = choice
+        self.accept()
+
+
 class StackBar(QWidget):
     """Image stack navigation above the ROI pages. The application controller does the loading and logging."""
 
     previous_requested = pyqtSignal()
+    next_requested = pyqtSignal()         # the image after this one, without marking this one
     skip_requested = pyqtSignal(str)      # note (may be empty)
     jump_requested = pyqtSignal(int)      # stack index
     leave_requested = pyqtSignal()
@@ -86,12 +342,21 @@ class StackBar(QWidget):
         self._title = QLabel()
         self._title.setStyleSheet("font-size: 14px; font-weight: bold;")
         self._title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # back / forward through the stack, on the right before Skip (this image keeps its status)
+        self._back = QPushButton("\u2039")
+        self._back.setObjectName("navArrow")
+        self._back.setToolTip("Previous image in the stack (this one keeps its status)")
+        self._fwd = QPushButton("\u203a")
+        self._fwd.setObjectName("navArrow")
+        self._fwd.setToolTip("Next image in the stack (this one keeps its status; use Skip to mark it skipped)")
         self._status = QLabel()
         self._status.setStyleSheet("font-size: 13px;")
         lay.addWidget(self._title, 1)
         lay.addWidget(self._status)
-        self._prev = QPushButton("Previous")
-        self._prev.setToolTip("Go back to the image before this one")
+        self._spectra = QLabel()          # background spectra of the other images (set_spectra_status)
+        self._spectra.setStyleSheet("font-size: 12px; color: #bdbdbd;")
+        self._spectra.hide()
+        lay.addWidget(self._spectra)
         self._skip = QPushButton("Skip")
         self._skip.setToolTip("Leave this image without an ROI (marked skipped in the log, with an optional note) "
                               "and go to the next one")
@@ -100,9 +365,10 @@ class StackBar(QWidget):
         self._leave = QPushButton("Leave stack")
         self._leave.setToolTip("Stop going through the stack (what is done is kept in the log; choose the same "
                                "folder again to carry on where you left off)")
-        for b in (self._prev, self._skip, self._list, self._leave):
+        for b in (self._back, self._fwd, self._skip, self._list, self._leave):
             lay.addWidget(b)
-        self._prev.clicked.connect(self.previous_requested.emit)
+        self._back.clicked.connect(self.previous_requested.emit)
+        self._fwd.clicked.connect(self.next_requested.emit)
         self._skip.clicked.connect(self._on_skip)
         self._list.clicked.connect(self._on_list)
         self._leave.clicked.connect(self.leave_requested.emit)
@@ -118,8 +384,13 @@ class StackBar(QWidget):
         self._message = text
         self.refresh()
 
+    def set_spectra_status(self, text: str) -> None:
+        """How far the background spectra of the other images are (empty: hidden)."""
+        self._spectra.setText(text)
+        self._spectra.setVisible(bool(text))
+
     def set_busy(self, busy: bool) -> None:
-        for b in (self._prev, self._skip, self._list):
+        for b in (self._back, self._fwd, self._skip, self._list):
             b.setEnabled(not busy)
         if not busy:
             self.refresh()
@@ -140,7 +411,8 @@ class StackBar(QWidget):
         if self._message:
             text += f"  ·  <span style='color:#ffb347'>{self._message}</span>"
         self._status.setText(text)
-        self._prev.setEnabled(s.index > 0)
+        self._back.setEnabled(s.index > 0)
+        self._fwd.setEnabled(s.index < len(s) - 1)
 
     def _on_skip(self) -> None:
         note, ok = QInputDialog.getText(self, "Skip image", "Why is this image skipped? (optional; kept in the log)")
@@ -183,6 +455,18 @@ QPushButton#primary {{ background: {ACCENT}; }}
 QPushButton#primary:hover {{ background: rgb(115, 70, 255); }}
 QPushButton:disabled {{ color: rgb(140, 140, 140); background: rgb(55, 55, 55); }}
 """
+
+
+MESSAGE_STYLE = f"""
+QMessageBox {{ background: rgb(36, 36, 40); }}
+QMessageBox QLabel {{ color: white; background: transparent; font-size: 14px; }}
+QMessageBox QTextEdit {{ background: rgb(28, 28, 30); color: white; border: 1px solid rgb(70, 70, 70); }}
+QPushButton {{ color: white; font-size: 14px; background: rgb(70, 70, 70); border-radius: 8px; padding: 7px 16px;
+               min-width: 90px; }}
+QPushButton:hover {{ background: rgb(95, 95, 95); }}
+QPushButton#primary {{ background: {ACCENT}; font-weight: 600; }}
+QPushButton#primary:hover {{ background: rgb(115, 70, 255); }}
+"""  # message boxes over the stack (white text, every button readable; the default one in the accent colour)
 
 
 def _trim(text) -> str:

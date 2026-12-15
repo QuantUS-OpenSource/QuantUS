@@ -241,6 +241,10 @@ class ApplicationModel(BaseModel):
         self._selected_config_type: Optional[str] = None
         self._config_data: Optional[RfAnalysisConfig] = None
         self._config_worker: Optional[ConfigLoadingWorker] = None
+        # how the last config was made (load_config), so the image stack batch analysis can make it again for
+        # every image: config_type, config_path, config_kwargs (without spectra), measured_settings (Measured from
+        # the Data: its page settings, else None)
+        self._config_recipe: Optional[Dict[str, Any]] = None
         
         # Analysis state
         self._analysis_types: Dict[str, Any] = {}
@@ -528,6 +532,16 @@ class ApplicationModel(BaseModel):
         self._set_loading(True)
         self._scan_worker.start()
     
+    def use_loaded_image(self, image_data) -> None:
+        """An image loaded elsewhere (an image stack loads the next image in advance): as load_image once its
+        worker has finished (image_loaded follows from the event loop, as after a load)."""
+        from PyQt6.QtCore import QTimer
+        if self._scan_worker and self._scan_worker.isRunning():
+            self._scan_worker.quit()
+            self._scan_worker.wait()
+        self.set_roi_band(None, None)  # a new image invalidates any band from an earlier ROI
+        QTimer.singleShot(0, lambda: self._on_image_loading_complete(image_data))
+
     def _validate_image_input(self, input_data: Dict[str, Any]) -> bool:
         """
         Validate input data for scan loading.
@@ -869,8 +883,14 @@ class ApplicationModel(BaseModel):
             self._emit_error("No config type selected")
             return
         
-        if config_kwargs is None:
-            config_kwargs = {}
+        config_kwargs = dict(config_kwargs or {})
+        measured_settings = config_kwargs.pop("measured_settings", None)   # Measured from the Data page settings
+        self._config_recipe = {
+            "config_type": self._selected_config_type,
+            "config_path": config_path,
+            "config_kwargs": {k: v for k, v in config_kwargs.items() if k != "precomputed_spectra"},
+            "measured_settings": measured_settings,
+        }
         
         # Validate input for file-based configs
         if config_path and not os.path.exists(config_path):
@@ -899,6 +919,11 @@ class ApplicationModel(BaseModel):
         self._set_loading(True)
         self._config_worker.start()
     
+    @property
+    def config_recipe(self) -> Optional[Dict[str, Any]]:
+        """How the last config was made (see __init__), or None."""
+        return self._config_recipe
+
     def set_config_data(self, config_data: RfAnalysisConfig) -> None:
         """
         Set configuration data directly (for custom configs).

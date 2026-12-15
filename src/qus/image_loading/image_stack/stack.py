@@ -14,7 +14,9 @@ controller drive it.
 """
 
 import csv
+import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +32,54 @@ BY_MATCH, BY_USER, BY_FIXED = "settings match", "chosen by hand", "one reference
 
 def _norm(p) -> str:
     return os.path.normcase(os.path.abspath(str(p)))
+
+
+# ROI files QuantUS names itself (roi_file_path: <kind>ROI_<date>-<time>[_n].pkl); only these are ever removed
+QUANTUS_ROI_NAME = re.compile(r"(Guided|Automatic|Manual)ROI_\d{8}-\d{6}(_\d+)?\.pkl", re.IGNORECASE)
+
+
+def discard_roi_file(path) -> List[str]:
+    """Send an ROI file QuantUS wrote (and the .mat saved with it) to the Recycle Bin. A file with any other name
+    (loaded, or named by hand) is left alone. Returns the files removed; a failure is logged, not raised."""
+    p = Path(path)
+    if not QUANTUS_ROI_NAME.fullmatch(p.name) or not p.is_file():
+        return []
+    removed = []
+    for f in (p, p.with_suffix(".mat")):
+        if f.is_file():
+            try:
+                move_to_recycle_bin(f)
+                removed.append(str(f))
+            except OSError as e:
+                logging.warning(f"Could not remove the replaced ROI file {f}: {e}")
+    return removed
+
+
+def move_to_recycle_bin(path) -> None:
+    """Move a file to the Recycle Bin (Windows: restorable from there); elsewhere send2trash if installed, else the
+    file is deleted. Raises OSError on failure."""
+    path = os.path.abspath(str(path))
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+        FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
+        op = SHFILEOPSTRUCTW(None, FO_DELETE, path + "\0", None,
+                             FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI, False, None, None)
+        result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if result or op.fAnyOperationsAborted or os.path.exists(path):
+            raise OSError(f"the Recycle Bin refused it (code {result})")
+        return
+    try:
+        from send2trash import send2trash
+    except ImportError:
+        os.remove(path)
+        return
+    send2trash(path)
 
 
 def _inside(path, folder) -> bool:
@@ -67,7 +117,12 @@ def find_images(folder, extensions: Sequence[str], exclude: Iterable = ()) -> Li
     twins = [t.parent / t.name[: -len(t.suffix)] for t in tars] + \
             [t.parent / f"{t.name[: -len(t.suffix)]}_extracted" for t in tars]
     found = [f for f in found if f.suffix.lower() == ".tar" or not any(_inside(f, d) for d in twins)]
-    return sorted(found, key=lambda p: str(p).lower())
+    return sorted(found, key=natural_key)
+
+
+def natural_key(p) -> list:
+    """Sort key: numbers in the path as numbers (capture_2 before capture_10), case ignored."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", str(p).lower())]
 
 
 @dataclass
@@ -95,6 +150,7 @@ class ImageStack:
         self.scan_loader_kwargs = dict(scan_loader_kwargs or {})
         self.library = library                        # ReferenceLibrary (a reference per image) or None
         self.seg_type: Optional[str] = None          # ROI method chosen on the first image, used for the next ones
+        self.delete_replaced_rois = False             # an image's new ROI sends its earlier ROI file to the bin
         self.index = 0
         self._read_log()
         if library is None:
@@ -144,27 +200,44 @@ class ImageStack:
 
     def match_all(self, progress: Optional[Callable[[int, int], None]] = None) -> None:
         """The matching reference set of every image (a reference chosen by hand earlier, in the log, is kept)."""
-        from .reference_match import capture_settings
         for i, e in enumerate(self.entries):
             if progress:
                 progress(i, len(self.entries))
             if e.reference_by == BY_USER and e.reference and all(os.path.exists(r) for r in e.reference):
                 e.reference_label = self._label_of(e.reference)
                 continue
-            e.reference, e.reference_by, e.reference_label, e.reference_problem = [], "", "", ""
-            try:
-                settings = capture_settings(e.path)
-            except Exception as ex:
-                e.reference_problem = f"could not read the image's settings (rf.yml): {ex}"
-                continue
-            best = self.library.best_for(e.path, settings)
-            if best is not None:
-                e.reference, e.reference_by = [str(c) for c in best.captures], BY_MATCH
-                e.reference_label = best.label(self.folder)
-            else:
-                closest = self.library.ranked(settings)[:1]
-                e.reference_problem = ("no reference matches; closest " + closest[0].label(self.folder) + " differs in: "
-                                       + "; ".join(closest[0].differences)) if closest else "no reference captures"
+            self._match_entry(e)
+
+    def hand_chosen(self) -> List[int]:
+        """Images (not skipped) whose reference was chosen by hand on an earlier pass (read from the log)."""
+        return [i for i, e in enumerate(self.entries) if e.reference_by == BY_USER and e.status != SKIPPED]
+
+    def forget_hand_choices(self, indices: Iterable[int]) -> None:
+        """Choose these images' references again: match them as on a first pass (a matching set, or none: the
+        reference is asked for when the image is reached). The log changes when a reference is chosen."""
+        for i in indices:
+            e = self.entries[i]
+            if e.reference_by == BY_USER:
+                if e.note.startswith("reference chosen by hand"):
+                    e.note = ""
+                self._match_entry(e)
+
+    def _match_entry(self, e: "StackEntry") -> None:
+        from .reference_match import capture_settings
+        e.reference, e.reference_by, e.reference_label, e.reference_problem = [], "", "", ""
+        try:
+            settings = capture_settings(e.path)
+        except Exception as ex:
+            e.reference_problem = f"could not read the image's settings (rf.yml): {ex}"
+            return
+        best = self.library.best_for(e.path, settings)
+        if best is not None:
+            e.reference, e.reference_by = [str(c) for c in best.captures], BY_MATCH
+            e.reference_label = best.label(self.folder)
+        else:
+            closest = self.library.ranked(settings)[:1]
+            e.reference_problem = ("no reference matches; closest " + closest[0].label(self.folder) + " differs in: "
+                                   + "; ".join(closest[0].differences)) if closest else "no reference captures"
 
     def _label_of(self, captures: Sequence[str]) -> str:
         folders = {str(Path(c).parent) for c in captures}
@@ -265,17 +338,39 @@ class ImageStack:
         e.updated = datetime.now().isoformat(timespec="seconds")
         self.write_log()
 
-    def mark_done(self, roi_file: str, roi_method: str = "", index: Optional[int] = None) -> None:
+    def mark_done(self, roi_file: str, roi_method: str = "", index: Optional[int] = None) -> List[str]:
+        """Log the image's ROI. With delete_replaced_rois on, the image's earlier ROI file (if QuantUS wrote it and
+        no other image uses it) goes to the Recycle Bin; returns the files removed."""
         i = self.index if index is None else index
         e = self.entries[i]       # the note of a reference chosen by hand stays (an earlier skip's does not)
+        old = e.roi_file
         self._set(i, DONE, roi_file=str(roi_file), roi_method=roi_method,
                   note=e.note if e.reference_by == BY_USER else "")
+        if not (self.delete_replaced_rois and old) or _norm(old) == _norm(roi_file):
+            return []
+        if any(_norm(o.roi_file) == _norm(old) for k, o in enumerate(self.entries) if k != i and o.roi_file):
+            return []
+        return discard_roi_file(old)
 
     def mark_skipped(self, note: str = "", index: Optional[int] = None) -> None:
         i = self.index if index is None else index
         e = self.entries[i]
         # a skipped image keeps the ROI file of an earlier pass in the log (not deleted)
         self._set(i, SKIPPED, roi_file=e.roi_file, roi_method=e.roi_method, note=note)
+
+    def reopen(self, indices: Iterable[int]) -> None:
+        """Images to draw again (e.g. the skipped ones, or every image): back to pending. Their ROI file stays in the
+        log, so the ROI page shows the earlier ROI to keep or change (going on to another image saves it again).
+        The stack then starts at the first of them."""
+        stamp = datetime.now().isoformat(timespec="seconds")
+        for i in indices:
+            e = self.entries[i]
+            e.status, e.updated = PENDING, stamp
+            if e.reference_by != BY_USER:          # a skip's reason goes; a reference chosen by hand stays
+                e.note = ""
+        self.write_log()
+        first = self.first_unfinished()
+        self.index = first if first is not None else 0
 
     def next_index(self) -> Optional[int]:
         """The image to go to after the current one: the next pending one (wrapping round), else None."""

@@ -24,7 +24,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2              # 2: window_depths (the screen starts on the final window, no rounds)
 CM = 0.1
 
 
@@ -42,6 +42,8 @@ class SpectraCache:
     frame_fp: Dict[tuple, Dict[int, object]] = field(default_factory=dict)  # (windows, step) -> {frame: FirstPass}
     vessel: Dict[float, Dict[int, np.ndarray]] = field(default_factory=dict)  # threshold dB -> {frame: mask}
     windows: Optional[tuple] = None                                        # the default window (ax, lat) mm
+    window_depths: Optional[tuple] = None    # usable depths (mm) that window was taken over (None: all depths)
+    correlation_key: str = ""                # correlation settings of that window (correlation_key)
     seconds: float = 0.0
 
     def frames_for(self, ref_key) -> Dict[int, object]:
@@ -171,15 +173,18 @@ def precompute_image(image_data, progress: Callable[[float, str], None] = lambda
     n_frames = rf_all.shape[0] if rf_all.ndim == 3 else 1
     frame_idx = getattr(image_data, "frame_indices", None)
     originals = [int(i) for i in frame_idx] if frame_idx is not None else list(range(n_frames))
-    depths, windows, intersect, rounds = None, None, None, 0
+    depths, windows, intersect, rounds, tried, win_depths = None, None, None, 0, set(), None
     while True:
         w = window_over_depths(corr, window_depth_range(depths, preset))
         new = (w["ax_window_mm"], w["lat_window_mm"])
         if not (np.isfinite(new[0]) and np.isfinite(new[1])):
             raise ValueError("no recommended window: the correlation never dropped below the threshold")
-        if new == windows and intersect is not None:
+        if new in tried and intersect is not None:   # unchanged, or flipping back to an earlier one: as the screen
+            if new == windows and depths is not None:
+                win_depths = depths                  # the same window over the usable depths: those depths
             break
-        windows = new
+        tried.add(new)
+        windows, win_depths = new, depths
         step = round(0.25 * windows[0], 2)
         ref_key = (windows, round(step, 4))
         kw = _first_pass_kw(image_data, windows, step)
@@ -199,6 +204,8 @@ def precompute_image(image_data, progress: Callable[[float, str], None] = lambda
         rounds += 1
         depths = d
     cache.windows = windows
+    cache.window_depths = None if win_depths is None else tuple(float(v) for v in win_depths)
+    cache.correlation_key = correlation_key(settings)
     step = round(0.25 * windows[0], 2)
     ref_key = (windows, round(step, 4))
     ref = cache.ref_fp[ref_key]

@@ -258,6 +258,7 @@ class ManualRoiPage(QWidget):
         self._moved = False
         self._loaded_path: Optional[Path] = None
         self._changed = False
+        self._stack_saved = None               # (path, band-pass) saved when leaving for another stack image
         self._asked_file = False
         self._win, self._win_error = None, None    # analysis-size window (correlation lengths), computed below
         self._display_bp: Optional[RfBandpass] = None   # band-pass of the B-mode / vessel outlines shown
@@ -739,6 +740,7 @@ class ManualRoiPage(QWidget):
                 self._rois[g] = roi
         self._rois = {g: r for g, r in self._rois.items() if not _same(r, self._base)}
         self._changed = True
+        self._stack_saved = None
         self._refresh()
 
     def _same_on_all(self) -> None:
@@ -748,6 +750,7 @@ class ManualRoiPage(QWidget):
             return
         self._base, self._rois = roi, {}
         self._changed = True
+        self._stack_saved = None
         self._refresh()
 
     def _clear_roi(self) -> None:
@@ -765,6 +768,7 @@ class ManualRoiPage(QWidget):
         else:
             self._left_out.add(f)
         self._changed = True
+        self._stack_saved = None
         self._refresh()
 
     def _update_use_button(self) -> None:
@@ -1557,7 +1561,13 @@ class ManualRoiPage(QWidget):
         super().showEvent(event)
         if self._load and not self._asked_file:     # Load ROI: ask for the file straight away (once)
             self._asked_file = True
-            QTimer.singleShot(0, self._open_file)
+            QTimer.singleShot(0, self._ask_for_file)
+
+    def _ask_for_file(self) -> None:
+        """The file dialog, unless a file was opened meanwhile: open_roi_file, called by an image stack or batch
+        analysis just after the page is shown (its logged ROI), comes before this queued call runs."""
+        if self._loaded_path is None:
+            self._open_file()
 
     def open_roi_file(self, path) -> bool:
         """Open this ROI file instead of asking for one (Load ROI in an image stack: the image's logged ROI)."""
@@ -1566,16 +1576,25 @@ class ManualRoiPage(QWidget):
 
     def _open_file(self) -> None:
         start = str(self._default_save_path())
-        path, _ = QFileDialog.getOpenFileName(self, "Open ROI file", start, "QuantUS ROI (*.pkl *.pickle)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open ROI file", start,
+                                              "QuantUS ROI (*.pkl *.pickle);;pyqus / MATLAB draw_roi ROI (*.mat *.json)")
         if path:
             self.load_file(path)
 
     def load_file(self, path) -> bool:
         path = Path(path)
+        imported = path.suffix.lower() in (".mat", ".json")
         try:
-            with open(path, "rb") as f:
-                info = pickle.load(f)
-            if not isinstance(info, dict) or "Spline X" not in info:
+            if imported:                                  # a pyqus / MATLAB draw_roi ROI: its outline in QuantUS mm
+                from src.qus.seg_loading.guided_roi.pyqus_roi import pyqus_outline_mm, read_pyqus_roi
+                roi = read_pyqus_roi(path)
+                outline = pyqus_outline_mm(roi, self._image, self._axial, self._lateral)
+                info = {"ROI Outline mm": (outline[:, 0], outline[:, 1]), "Frame": roi["frame"],
+                        "Frame Numbering": "cine"}
+            else:
+                with open(path, "rb") as f:
+                    info = pickle.load(f)
+            if not imported and (not isinstance(info, dict) or "Spline X" not in info):
                 raise ValueError("not a QuantUS ROI file (no Spline X / Y)")
             try:
                 info = roi_frames_to_positions(self._image, info)
@@ -1618,7 +1637,9 @@ class ManualRoiPage(QWidget):
         self._base = base
         self._rois = {f: r for f, r in rois.items() if 0 <= f < self._n and not _same(r, base)}
         self._left_out = {f for f in left_out if 0 <= f < self._n}
-        self._loaded_path, self._changed = path, False
+        # an imported (pyqus) ROI counts as changed: Accept saves it as a QuantUS ROI file
+        self._loaded_path, self._changed = path, imported
+        self._stack_saved = None
         try:                                              # the file's RF band-pass (set on the screen)
             self._loaded_bandpass = RfBandpass.from_dict(info.get("RF Bandpass"))
         except (KeyError, TypeError, ValueError):
@@ -1651,6 +1672,36 @@ class ManualRoiPage(QWidget):
             if self._apply_bandpass(bp):
                 self.roi_accepted.emit({"seg_path": str(self._loaded_path), "seg_loader_kwargs": {}, **extra})
             return
+        path = self._write_roi(frames, bp, band)
+        if path is None:
+            return
+        if self._apply_bandpass(bp):
+            self.roi_accepted.emit({"seg_path": str(path), "seg_loader_kwargs": {}, **extra})
+
+    def save_roi_for_stack(self):
+        """Image stack, going to another image: the ROI drawn (or opened) here counts as accepted. Saved as Accept
+        saves it, unless it is the opened file unchanged or was saved already and not changed since. Returns the ROI
+        file's path, None if there is no ROI (nothing to save), or False if it could not be saved (stay here)."""
+        frames = self._frames_with_roi()
+        if not frames:
+            return None
+        try:
+            bp = self._bandpass()
+        except ValueError as e:
+            self._show_error(f"RF band-pass filter: {e}")
+            return False
+        if self._loaded_path is not None and not self._changed and bp == getattr(self, "_loaded_bandpass", None):
+            return str(self._loaded_path)
+        if getattr(self, "_stack_saved", None) is not None and bp == self._stack_saved[1]:   # saved, no edit since
+            return self._stack_saved[0]
+        path = self._write_roi(frames, bp, self._roi_band())
+        if path is None:
+            return False
+        self._stack_saved = (str(path), bp)        # cleared by the next edit (where _changed is set)
+        return str(path)
+
+    def _write_roi(self, frames, bp, band):
+        """Save the ROI file (pkl, and .mat for a drawn outline): its path, or None (the error is shown)."""
         main = self._frame if self._frame in frames else frames[0]
         main_roi = self._roi_for(main)
         differ = any(not _same(self._roi_for(f), main_roi) for f in frames)
@@ -1702,10 +1753,9 @@ class ManualRoiPage(QWidget):
                 path = target
         except Exception as e:
             self._show_error(f"Could not save the ROI: {e}")
-            return
+            return None
         self._error.hide()
-        if self._apply_bandpass(bp):
-            self.roi_accepted.emit({"seg_path": str(path), "seg_loader_kwargs": {}, **extra})
+        return path
 
     def _apply_bandpass(self, bp: Optional[RfBandpass]) -> bool:
         """Band-pass the image's RF (sample and, if chosen, reference) for the next steps; None: the RF as loaded."""

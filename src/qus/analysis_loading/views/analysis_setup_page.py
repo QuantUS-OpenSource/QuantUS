@@ -54,7 +54,11 @@ MEASUREMENTS = [
      ]),
     ("envelope", "Envelope statistics",
      "Statistics of the echo envelope in each window (scatterer density and organisation).", True, [
-         ("nakagami", "Nakagami", ["nakagami_params"], "Nakagami shape (m) and scale (omega) per window."),
+         ("nakagami_mle", "Nakagami (MLE)", ["nakagami_mle"],
+          "Nakagami shape (m) and scale (omega) per window, by maximum likelihood over all of the window's envelope "
+          "samples (as MATLAB mle / NakagamiMLE.m)."),
+         ("nakagami", "Nakagami (moments)", ["nakagami_params"],
+          "Nakagami shape (m) and scale (omega) per window, from moments of each depth row, averaged over the rows."),
          ("homodyned_k", "Homodyned K", ["homodyned_k_params", "homodyned_k_scan_stats"],
           "Homodyned-K parameters per window and their scan averages."),
      ]),
@@ -247,6 +251,7 @@ class AnalysisSetupPage(QWidget, BaseViewMixin):
     """Measurement cards + settings panel. run_requested(functions, settings)."""
 
     run_requested = pyqtSignal(list, dict)
+    batch_run_requested = pyqtSignal(list, dict)   # image stack: the same measurements on every image with an ROI
     back_requested = pyqtSignal()
     close_requested = pyqtSignal()
 
@@ -345,6 +350,11 @@ class AnalysisSetupPage(QWidget, BaseViewMixin):
         self._run = QPushButton("Run analysis")
         self._run.setStyleSheet(RUN_STYLE)
         bottom.addWidget(self._run)
+        self._batch_run = QPushButton("Run on all images")   # image stack batch analysis (set_batch)
+        self._batch_run.setStyleSheet(RUN_STYLE)
+        self._batch_run.hide()
+        self._batch_run.clicked.connect(self._on_batch_run)
+        bottom.addWidget(self._batch_run)
         outer.addLayout(bottom)
 
         first = next(iter(self._cards), None)
@@ -600,23 +610,43 @@ class AnalysisSetupPage(QWidget, BaseViewMixin):
     def _update_run_enabled(self) -> None:
         self._run.setEnabled(bool(self.selected_functions()))
         self._run.setToolTip("" if self._run.isEnabled() else "Tick at least one measurement")
+        self._batch_run.setEnabled(self._run.isEnabled())
 
-    def _on_run(self) -> None:
+    def set_batch(self, n_images: int) -> None:
+        """Image stack batch analysis: show "Run on all n images" (this image is the example whose config and
+        measurements are repeated on every image with an ROI); "Run analysis" still runs this image alone."""
+        self._batch_run.setText(f"Run on all {n_images} images")
+        self._batch_run.setToolTip("The same config choice and measurements on every image of the stack that has "
+                                   "an ROI. Run analysis runs this image alone, to check the results first.")
+        self._batch_run.setVisible(n_images > 0)
+
+    def _collect(self):
+        """(functions, settings) to run, or None (the error is shown)."""
         self.clear_error()
         try:
             self._store_inputs()
         except ValueError as e:
             self.show_error(f"Check the settings: {e}")
-            return
+            return None
         funcs = self.selected_functions()
         if not funcs:
             self.show_error("Tick at least one measurement.")
-            return
+            return None
         params = {}
         phantom = self._phantom_values()
         for name, default in self._params_for(funcs).items():
             params[name] = phantom.get(name, self._values.get(name, self._gui_default(name, default)))
-        self.run_requested.emit(funcs, params)
+        return funcs, params
+
+    def _on_run(self) -> None:
+        got = self._collect()
+        if got is not None:
+            self.run_requested.emit(*got)
+
+    def _on_batch_run(self) -> None:
+        got = self._collect()
+        if got is not None:
+            self.batch_run_requested.emit(*got)
 
     # ------------------------------------------------------------------ BaseViewMixin
     def show_loading(self) -> None:

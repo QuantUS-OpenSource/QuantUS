@@ -2,6 +2,7 @@
 Main Application Controller for QuantUS GUI MVC architecture
 """
 
+import os
 import sys
 from typing import Optional
 import qdarktheme
@@ -47,6 +48,7 @@ class ApplicationController(QObject):
         self._image_loading_controller: Optional[ImageLoadingController] = None
         self._segmentation_controller: Optional[SegmentationLoadingController] = None
         self._frame_selection_page = None   # cine frame selection (between image loading and segmentation)
+        self._stack_method_page = None      # image stack: the ROI method, chosen once for all images
         self._config_loading_controller: Optional[ConfigLoadingController] = None
         self._analysis_loading_controller: Optional[AnalysisLoadingController] = None
         self._visualization_loading_controller: Optional[VisualizationLoadingController] = None
@@ -65,6 +67,12 @@ class ApplicationController(QObject):
         self._stack_shown: Optional[int] = None   # index of the stack image on screen
         self._stack_roi_path: Optional[str] = None
         self._stack_message = ""           # shown on the bar after the next image is loaded
+        self._stack_spectra: Optional[dict] = None   # {"worker", "cancel"}: other images' spectra in the background
+        self._stack_preload: Optional[dict] = None   # the next image, loaded in the background (_stack_start_preload)
+        # Batch analysis of a stack (src/qus/image_loading/image_stack/batch.py): the first image with an ROI goes
+        # through the config and analysis setup screens as an example; "Run on all images" repeats that on all
+        self._batch: Optional[dict] = None   # {"stack", "items", "loading"} while setting it up
+        self._batch_page = None              # BatchPage while it is shown
 
         # Setup main widget
         self._setup_main_widget()
@@ -205,9 +213,12 @@ class ApplicationController(QObject):
         if self._stack_bar is None:
             self._stack_bar = StackBar()
             self._stack_bar.previous_requested.connect(self._stack_previous)
+            self._stack_bar.next_requested.connect(self._stack_next)
             self._stack_bar.skip_requested.connect(self._stack_skip)
-            self._stack_bar.jump_requested.connect(self._stack_load)
+            self._stack_bar.jump_requested.connect(self._stack_jump)
             self._stack_bar.leave_requested.connect(self._on_leave_stack)
+        self._stack_stop_spectra()             # (a stack before this one)
+        self._stack_preload = None
         self._stack = stack
         self._stack_shown = None
         self._stack_roi_path = None
@@ -270,8 +281,74 @@ class ApplicationController(QObject):
         self._stack_loading = True
         self._stack_bar.set_busy(True)
         self._stack_bar.set_message(f"loading image {index + 1}...")
+        pre = self._stack_preload
+        if pre is not None and pre["index"] == index and pre["key"] == self._stack_preload_key(index):
+            if pre["image"] is not None:
+                self._stack_use_preload(pre)
+                return
+            if pre["worker"].isRunning():          # still loading in the background: use it when it is done
+                pre["wanted"] = True
+                return
+        self._stack_preload = None
         self._model.load_image(str(self._stack.current.path), self._stack.reference_for(index),
                                self._stack.scan_loader_kwargs)
+
+    # ------------------------------------------------------------------ next image loaded in advance
+    def _stack_preload_key(self, index: int) -> tuple:
+        e = self._stack.entries[index]
+        return (str(e.path), tuple(e.reference), repr(sorted(self._stack.scan_loader_kwargs.items())),
+                self._model.selected_scan_type)
+
+    def _stack_start_preload(self) -> None:
+        """While an image is on screen, the one the stack goes to next (Accept / Skip: the next unfinished image;
+        otherwise the one after it, as the forward arrow) is loaded in the background, so going on does not wait
+        for the file to be read. One image only (a cine takes a few hundred MB). Its spectra cache is attached when
+        it is used (the background spectra may not have reached it yet)."""
+        from src.qus.seg_loading.guided_roi.views.common import Worker
+        from engines.qus.quantus.entrypoints import scan_loading_step
+        stack = self._stack
+        if stack is None or self._stack_shown is None:
+            return
+        nxt = stack.first_unfinished(self._stack_shown + 1)
+        if nxt is None or nxt == self._stack_shown:      # (wraps round to the image on screen)
+            nxt = self._stack_shown + 1
+        if not 0 <= nxt < len(stack) or not stack.entries[nxt].reference:
+            self._stack_preload = None
+            return
+        key = self._stack_preload_key(nxt)
+        if self._stack_preload is not None and self._stack_preload["key"] == key:
+            return
+        e = stack.entries[nxt]
+        scan_type, path, ref = self._model.selected_scan_type, str(e.path), stack.reference_for(nxt)
+        kwargs = dict(stack.scan_loader_kwargs)
+        worker = Worker(lambda: scan_loading_step(scan_type, path, ref, **kwargs))
+        pre = {"index": nxt, "key": key, "worker": worker, "image": None, "wanted": False}
+
+        def on_done(image) -> None:
+            pre["image"] = image
+            if self._stack_preload is pre and pre["wanted"]:
+                self._stack_use_preload(pre)
+
+        def on_failed(_error) -> None:
+            if self._stack_preload is not pre:
+                return
+            self._stack_preload = None
+            if pre["wanted"] and self._stack is stack:      # load it the usual way (its error is shown then)
+                self._model.load_image(path, ref, kwargs)
+
+        worker.done.connect(on_done)
+        worker.failed.connect(on_failed)
+        self._stack_preload = pre
+        worker.start()
+
+    def _stack_use_preload(self, pre: dict) -> None:
+        from src.qus.image_loading.image_stack.spectra_cache import attach_spectra_cache
+        self._stack_preload = None
+        image = pre["image"]
+        e = self._stack.entries[pre["index"]]
+        attach_spectra_cache(image, str(e.path), self._stack.reference_for(pre["index"]),
+                             self._stack.scan_loader_kwargs)
+        self._model.use_loaded_image(image)
 
     def _stack_go_on(self) -> None:
         """To the next unfinished image, or the end of the stack."""
@@ -292,11 +369,18 @@ class ApplicationController(QObject):
             self._stack.seg_type, self._stack.seg_type or "")
         self._stack.index = self._stack_shown
         try:
-            self._stack.mark_done(self._stack_roi_path, method)
+            self._stack_note_removed(self._stack.mark_done(self._stack_roi_path, method))
         except OSError as e:
             self._stack_bar.set_message(f"could not write the log: {e}")
             return
         self._stack_go_on()
+
+    def _stack_note_removed(self, removed) -> None:
+        """The earlier ROI file(s) of an image went to the Recycle Bin (stack option): said on the bar next time."""
+        import os
+        if removed:
+            self._stack_message = ("earlier ROI moved to the Recycle Bin: "
+                                   + ", ".join(os.path.basename(f) for f in removed))
 
     def _stack_skip(self, note: str) -> None:
         if self._stack is None or self._stack_shown is None:
@@ -310,30 +394,136 @@ class ApplicationController(QObject):
         self._stack_go_on()
 
     def _stack_previous(self) -> None:
-        if self._stack is not None and self._stack_shown:
+        if self._stack is not None and self._stack_shown and self._stack_keep_drawn_roi():
             self._stack_load(self._stack_shown - 1)
 
+    def _stack_jump(self, index: int) -> None:
+        """Images...: another image of the stack (the ROI drawn on this one counts as accepted)."""
+        if self._stack is not None and self._stack_keep_drawn_roi():
+            self._stack_load(index)
+
+    def _stack_keep_drawn_roi(self) -> bool:
+        """Going to another image with the arrows or Images...: an ROI drawn on this one (any ROI page: Guided /
+        Automatic ROI, Manual Segmentation, Load ROI) counts as accepted: it is saved (the same questions as Accept when a check fails) and the image marked done.
+        False: a question was answered No, or the ROI or log could not be saved (stay on this image)."""
+        if self._stack_shown is None or self._segmentation_controller is None:
+            return True
+        page = self._segmentation_controller.view.currentWidget()
+        if not hasattr(page, "save_roi_for_stack") or not page.isVisible():
+            return True
+        path = page.save_roi_for_stack()
+        if path is None:                               # nothing drawn: the image keeps its status
+            return True
+        if path is False:
+            return False
+        from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI
+        method = {"Pkl roi": "Load ROI", GUIDED_ROI: "Guided ROI", AUTOMATIC_ROI: "Automatic ROI"}.get(
+            self._stack.seg_type, self._stack.seg_type or "")
+        entry = self._stack.entries[self._stack_shown]
+        if entry.status == "done" and entry.roi_file == path:
+            return True                                # this ROI is already the logged one
+        try:
+            self._stack_note_removed(self._stack.mark_done(path, method, index=self._stack_shown))
+        except OSError as e:
+            self._stack_bar.set_message(f"could not write the log: {e}")
+            return False
+        self._stack_bar.refresh()
+        return True
+
+    def _stack_next(self) -> None:
+        """The image after the one on screen, which keeps its status (Skip is what marks it skipped)."""
+        if self._stack is not None and self._stack_shown is not None and self._stack_keep_drawn_roi():
+            self._stack_load(self._stack_shown + 1)
+
     def _stack_open_logged_roi(self, seg_type: str) -> None:
-        """Load ROI in a stack: open the ROI file logged for this image (if any) instead of asking for one."""
+        """An image of the stack with an ROI logged (done): its ROI is shown on the ROI page, just made. Load ROI
+        and Manual Segmentation open the file (no file dialog for Load ROI); Guided / Automatic ROI draw it again
+        once their screen has loaded."""
         import os
-        if seg_type != "Pkl roi" or self._stack_shown is None or self._segmentation_controller is None:
+        if self._stack_shown is None or self._segmentation_controller is None:
             return
         roi_file = self._stack.entries[self._stack_shown].roi_file
-        page = self._segmentation_controller.view.currentWidget()   # the Load ROI page, just made
-        if roi_file and hasattr(page, "open_roi_file") and os.path.exists(roi_file):
+        if not roi_file or not os.path.exists(roi_file):
+            return
+        page = self._segmentation_controller.view.currentWidget()
+        if hasattr(page, "show_saved_roi"):                   # Guided / Automatic ROI
+            page.show_saved_roi(roi_file)
+        elif hasattr(page, "open_roi_file"):                  # Load ROI / Manual Segmentation
             page.open_roi_file(roi_file)
+
+    def _stack_start_spectra(self, seg_type: str) -> None:
+        """Guided / Automatic ROI chosen in a stack: the spectra of the other images to do are computed in the
+        background (spectra cache), so their ROI screens open quickly. Once per stack; the image on screen computes
+        its own. Other ROI methods do not use them."""
+        import threading
+        from PyQt6.QtWidgets import QApplication
+        from src.qus.seg_loading.guided_roi import AUTOMATIC_ROI, GUIDED_ROI
+        from src.qus.seg_loading.guided_roi.views.common import Worker
+        from src.qus.image_loading.image_stack.spectra_cache import precompute_stack
+        stack = self._stack
+        if stack is None or seg_type not in (GUIDED_ROI, AUTOMATIC_ROI) or self._stack_spectra is not None:
+            return
+        todo = [i for i, e in enumerate(stack.entries)
+                if e.status == "pending" and e.reference and i != self._stack_shown]
+        if not todo:
+            return
+        scan_type = self._model.selected_scan_type
+        cancel = threading.Event()
+        QApplication.instance().aboutToQuit.connect(cancel.set)   # before the workers are waited for on quit
+        worker = Worker(lambda progress: precompute_stack(stack, scan_type, todo, progress, cancel.is_set),
+                        with_progress=True)
+        bar = self._stack_bar
+
+        def on_progress(frac: float, _text: str) -> None:
+            if self._stack is stack and not cancel.is_set():
+                bar.set_spectra_status(f"Spectra of the other {len(todo)} images: {frac:.0%}")
+
+        def on_done(result) -> None:
+            if self._stack is not stack:
+                return
+            failed = result.get("failed") or {}
+            if result.get("cancelled"):
+                bar.set_spectra_status("")
+            elif failed:
+                bar.set_spectra_status(f"Spectra ready ({len(failed)} could not be computed in advance)")
+                bar.setToolTip("\n".join(f"{k}: {v}" for k, v in failed.items()))
+            else:
+                bar.set_spectra_status("Spectra of the other images ready")
+
+        worker.progress.connect(on_progress)
+        worker.done.connect(on_done)
+        worker.failed.connect(lambda e: self._stack is stack and bar.set_spectra_status(""))
+        self._stack_spectra = {"worker": worker, "cancel": cancel}
+        bar.set_spectra_status(f"Spectra of the other {len(todo)} images: starting")
+        worker.start()
+
+    def _stack_stop_spectra(self) -> None:
+        """Stop the background spectra (the images done so far stay in the cache)."""
+        if self._stack_spectra is not None:
+            self._stack_spectra["cancel"].set()
+            self._stack_spectra = None
+        if self._stack_bar is not None:
+            self._stack_bar.set_spectra_status("")
 
     def _stack_finished(self) -> None:
         from PyQt6.QtWidgets import QMessageBox
         if self._stack is None:
             return
         c = self._stack.counts()
-        QMessageBox.information(
-            self._widget_stack, "Image stack finished",
-            f"Every image of the stack has been gone through:\n{c['done']} with an ROI, {c['skipped']} skipped "
-            f"(of {len(self._stack)}).\n\nThe ROIs are saved next to their images; the list is in\n"
-            f"{self._stack.log_path}")
+        stack = self._stack
+        box = QMessageBox(QMessageBox.Icon.Information, "Image stack finished",
+                          f"Every image of the stack has been gone through:\n{c['done']} with an ROI, {c['skipped']} "
+                          f"skipped (of {len(stack)}).\n\nThe ROIs are saved next to their images; the list is in\n"
+                          f"{stack.log_path}", QMessageBox.StandardButton.Close, self._widget_stack)
+        analyse = None
+        if c['done']:
+            analyse = box.addButton(f"Analyse the {c['done']} images...", QMessageBox.ButtonRole.AcceptRole)
+            box.setInformativeText("Analyse: choose the config and measurements on the first image with an ROI, "
+                                   "then run them on every image with an ROI.")
+        box.exec()
         self._navigate_to_image_loading()
+        if analyse is not None and box.clickedButton() is analyse:
+            self._begin_batch_setup(stack)
 
     def _on_leave_stack(self) -> None:
         """Leave stack: back to the file selection page (the log keeps what was done)."""
@@ -341,6 +531,8 @@ class ApplicationController(QObject):
 
     def _leave_stack(self) -> None:
         """Stop going through the stack; the pages on screen stay (the bar is taken away)."""
+        self._stack_stop_spectra()
+        self._stack_preload = None             # (a load still running finishes and is dropped)
         self._stack = None
         self._stack_loading = False
         self._stack_shown = None
@@ -355,6 +547,80 @@ class ApplicationController(QObject):
             pass
 
     # ------------------------------------------------------------------ cine frame selection
+    # ------------------------------------------------------------------ batch analysis of a stack
+    def _begin_batch_setup(self, stack, load: bool = True) -> None:
+        """Analyse a stack: its first image with an ROI is loaded as the example (Load ROI with its logged ROI ->
+        config -> analysis setup, which offers "Run on all images")."""
+        from PyQt6.QtWidgets import QMessageBox
+        from src.qus.image_loading.image_stack.batch import batch_items
+        items = batch_items(stack)
+        if not items:
+            QMessageBox.information(self._widget_stack, "Batch analysis",
+                                    "No image of this stack has an ROI file (logged done, file found).")
+            self._batch = None
+            return
+        self._batch = {"stack": stack, "items": items, "loading": True}
+        if load:
+            example = items[0]
+            self._model.load_image(example.image_path, example.reference, stack.scan_loader_kwargs)
+
+    def _batch_open_example_roi(self) -> None:
+        """Load ROI page of the example image: open its logged ROI file (accept it to go on)."""
+        if self._batch is None or self._segmentation_controller is None:
+            return
+        page = self._segmentation_controller.view.currentWidget()
+        roi_file = self._batch["items"][0].roi_file
+        if hasattr(page, "open_roi_file") and os.path.exists(roi_file):
+            page.open_roi_file(roi_file)
+
+    def _run_batch(self, funcs: list, params: dict) -> None:
+        """'Run on all images': the example's config choice and measurements on every image with an ROI."""
+        from PyQt6.QtWidgets import QMessageBox
+        from src.qus.image_loading.image_stack.batch import BatchRecipe
+        from src.qus.image_loading.image_stack.batch_page import BatchPage
+        from src.qus.seg_loading.guided_roi.frame_precompute import n_workers
+        batch, recipe = self._batch, self._model.config_recipe
+        if batch is None or recipe is None or self._analysis_loading_controller is None:
+            return
+        stack, items = batch["stack"], batch["items"]
+        csv_note = f"The results table is written in {stack.folder}, and maps go in a folder next to each image."
+        answer = QMessageBox.question(
+            self._widget_stack, "Batch analysis",
+            f"Analyse {len(items)} images with the config choice and measurements set here?\n\n{csv_note}")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        batch_recipe = BatchRecipe(
+            scan_type=self._model.selected_scan_type, scan_loader_kwargs=dict(stack.scan_loader_kwargs),
+            config_type=recipe["config_type"], config_path=recipe["config_path"],
+            config_kwargs=dict(recipe["config_kwargs"]), measured_settings=recipe["measured_settings"],
+            analysis_type=self._analysis_loading_controller.analysis_type, analysis_funcs=list(funcs),
+            analysis_params=dict(params), config_label=self._config_label(recipe))
+        page = BatchPage(stack, batch_recipe, items, n_workers=n_workers())
+        page.done_requested.connect(self._navigate_to_image_loading)
+        self._batch_page = page
+        self._widget_stack.addWidget(page)
+        self._widget_stack.setCurrentWidget(page)
+        page.start()
+
+    def _config_label(self, recipe: dict) -> str:
+        if recipe.get("measured_settings") is not None:
+            return "Measured from the Data (computed on each image's ROI)"
+        key = recipe.get("config_type") or ""
+        if key == "custom":
+            return "Custom (same values for every image)"
+        names, labels = list(self._model.config_loaders.keys()), list(self._model.config_loader_names)
+        # (the display names list the loaders in order; Measured from the Data may follow them)
+        label = labels[names.index(key)] if key in names and len(labels) >= len(names) else key
+        path = recipe.get("config_path")
+        return f"{label}" + (f" ({os.path.basename(path)})" if path else "")
+
+    def _close_batch_page(self) -> None:
+        page, self._batch_page = self._batch_page, None
+        if page is None:
+            return
+        self._widget_stack.removeWidget(page)
+        page.deleteLater()
+
     def _on_image_loaded(self, image_data: UltrasoundRfImage) -> None:
         """A cine goes to the frame selection page first; anything else straight to segmentation."""
         if self._stack is not None:
@@ -364,11 +630,56 @@ class ApplicationController(QObject):
             self._stack_bar.set_busy(False)
             self._stack_bar.set_message(self._stack_message)   # e.g. an image before this could not be loaded
             self._stack_message = ""
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, self._stack_start_preload)
         self._cleanup_frame_selection()
+        if self._batch is not None and self._batch.get("loading"):
+            self._batch["loading"] = False
+            self._initialize_segmentation_loading(image_data)       # (no frame selection: the ROI file has them)
+            self._segmentation_controller.view.user_action.emit('seg_type_selected', 'Pkl roi')
+            return
+        if self._stack is not None and not self._stack.seg_type:
+            self._show_stack_method_page(image_data)          # once per stack, before the per-image pages
+            return
+        self._go_to_frames_or_segmentation(image_data)
+
+    def _go_to_frames_or_segmentation(self, image_data: UltrasoundRfImage) -> None:
         if frame_selection_needed(image_data):
             self._initialize_frame_selection(image_data)
         else:
             self._initialize_segmentation_loading(image_data)
+
+    def _show_stack_method_page(self, image_data: UltrasoundRfImage) -> None:
+        """Image stack: choose the ROI method once for every image, on its own page (no stack bar: no image is
+        being worked on yet). Then the first image's frame selection / ROI page follow with the bar."""
+        from src.qus.seg_loading.views.seg_type_selection_widget import SegTypeSelectionWidget
+        self._cleanup_stack_method_page()
+        page = SegTypeSelectionWidget(image_data)
+        page.setup_ui()
+        page.connect_signals()
+        page.set_seg_loaders(self._model.seg_loader_names)
+        page.set_stack_mode(os.path.basename(str(self._stack.folder).rstrip("\\/")), len(self._stack))
+        page.seg_type_selected.connect(self._on_stack_method_chosen)
+        page.back_requested.connect(self._navigate_to_image_loading)
+        self._stack_method_page = page
+        if self._stack_bar is not None:
+            self._stack_bar.hide()
+        self._widget_stack.addWidget(page)
+        self._widget_stack.setCurrentWidget(page)
+
+    def _on_stack_method_chosen(self, seg_type: str) -> None:
+        if self._stack is None:
+            return
+        self._stack.seg_type = seg_type          # used on every image; the ROI page opens with it
+        self._cleanup_stack_method_page()
+        self._go_to_frames_or_segmentation(self._model.image_data)
+
+    def _cleanup_stack_method_page(self) -> None:
+        page = self._stack_method_page
+        self._stack_method_page = None
+        if page is not None:
+            self._widget_stack.removeWidget(page)
+            page.deleteLater()
 
     def _initialize_frame_selection(self, image_data: UltrasoundRfImage) -> None:
         from src.qus.image_loading.frame_selection.frame_selection_page import FrameSelectionPage
@@ -484,6 +795,9 @@ class ApplicationController(QObject):
         self._analysis_loading_controller.user_action.connect(self._on_analysis_action)
         self._analysis_loading_controller.back_requested.connect(self._navigate_to_config_loading)
         
+        if self._batch is not None:   # the example image of a batch: "Run on all images" on the setup page
+            self._analysis_loading_controller.set_batch(len(self._batch["items"]))
+
         # Add to stack and show
         self._widget_stack.addWidget(self._analysis_loading_controller.get_widget())
         self._widget_stack.setCurrentWidget(self._analysis_loading_controller.get_widget())
@@ -511,7 +825,12 @@ class ApplicationController(QObject):
             self._initialize_segmentation_loading(self._image_data)
         elif action_name == 'load_image':
             stack = action_data.get('image_stack') if isinstance(action_data, dict) else None
-            if stack is not None:
+            if stack is not None and action_data.get('batch_analysis'):
+                if self._stack is not None:
+                    self._leave_stack()
+                self._begin_batch_setup(stack, load=False)   # the example image is being loaded already
+            elif stack is not None:
+                self._batch = None
                 self._start_stack(stack)
             elif self._stack is not None:
                 self._leave_stack()
@@ -526,9 +845,12 @@ class ApplicationController(QObject):
         """
         if action_name == 'seg_type_selected':
             self._model.set_roi_band(None, None)   # a band from an earlier ROI no longer applies
+            if self._batch is not None and action_data == "Pkl roi":
+                self._batch_open_example_roi()
             if self._stack is not None:
                 self._stack.seg_type = action_data  # used for the next images of the stack
                 self._stack_open_logged_roi(action_data)
+                self._stack_start_spectra(action_data)
         elif action_name == 'load_segmentation':
             if self._stack is not None and isinstance(action_data, dict):
                 self._stack_roi_path = action_data.get('seg_path')
@@ -577,6 +899,9 @@ class ApplicationController(QObject):
             action_data: Data associated with the action
         """
         
+        if action_name == 'analysis_setup_batch_run':
+            self._run_batch(*action_data)
+            return
         if action_name == 'analysis_loading_completed':
             # Prevent duplicate processing
             if hasattr(self, '_visualization_loading_controller') and self._visualization_loading_controller is not None:
@@ -661,11 +986,15 @@ class ApplicationController(QObject):
         """Navigate to image loading screen."""
         if self._stack is not None:       # back to the file selection: the stack ends (its log is kept)
             self._leave_stack()
+        if self._batch_page is not None and not self._batch_page.running:
+            self._close_batch_page()
+        self._batch = None
         # Reset image loading controller to initial state
         if self._image_loading_controller:
             self._image_loading_controller.reset_view()
             
         # Clean up frame selection and segmentation
+        self._cleanup_stack_method_page()
         self._cleanup_frame_selection()
         if self._segmentation_controller:
             self._cleanup_segmentation_loading()
@@ -911,6 +1240,8 @@ class ApplicationController(QObject):
         if self._widget_stack:
             self._widget_stack.removeEventFilter(self)
             
+        if self._batch_page is not None:      # a batch still running: stop after the image in progress
+            self._batch_page.shutdown()
         self._cleanup_image_loading()
         self._cleanup_frame_selection()
         self._cleanup_segmentation_loading()
