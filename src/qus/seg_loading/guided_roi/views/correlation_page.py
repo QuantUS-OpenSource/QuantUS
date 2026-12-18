@@ -22,7 +22,7 @@ CM = 0.1   # plots / depths in cm (window sizes stay in mm), as the ROI screens
 
 from .common import (
     CollapsibleSection,
-    AXIAL, BG, LATERAL, MUTED, REGION, SIDEBAR_WIDTH, TEXT, Worker, bmode_db, error_label, first_frame, heading, hint,
+    AXIAL, BG, LATERAL, MUTED, REGION, SIDEBAR_WIDTH, TEXT, Worker, bmode_db, bmode_db_as_recorded, error_label, first_frame, heading, hint,
     results_box, stop_worker, style_axes, style_legend, depth_lim, probe_at_bottom,
 )
 
@@ -48,7 +48,7 @@ class CorrelationPage(QWidget):
         ref = first_frame(image_data.get_phantom_frames() if hasattr(image_data, "get_phantom_frames")
                           else image_data.phantom_rf_data)
         self._axial, self._lateral = positions_from_image(image_data, *ref.shape)
-        self._bmode = bmode_db(ref)
+        self._bmode = bmode_db_as_recorded(image_data, ref, 0, phantom=True)   # the reference as recorded
         self._build_ui()
         self._set_custom_defaults()
         self._recompute_timer.stop()   # filling in the defaults is not an edit (it ran the result a second time)

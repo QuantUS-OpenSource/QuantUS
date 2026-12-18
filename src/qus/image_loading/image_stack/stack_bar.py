@@ -40,7 +40,7 @@ class StackListDialog(QDialog):
         self.chosen: Optional[int] = None
         lay = QVBoxLayout(self)
         c = stack.counts()
-        lay.addWidget(QLabel(f"{stack.folder}\n{len(stack)} images: {c[DONE]} done, {c[SKIPPED]} skipped, "
+        lay.addWidget(QLabel(f"{stack.folder}\n{n_images(len(stack))}: {c[DONE]} done, {c[SKIPPED]} skipped, "
                              f"{c[PENDING]} to do ({c['no reference']} without a matching reference).  "
                              f"Log: {stack.log_path.name}"))
         self._list = QListWidget()
@@ -84,6 +84,11 @@ QPushButton#primary:hover {{ background: rgb(115, 70, 255); }}
 """
 OK_COLOUR = "#3ddc84"
 WARN_COLOUR = "#ffb347"
+
+
+def n_images(n: int) -> str:
+    """'1 image' / '3 images'."""
+    return f"{n} image" if n == 1 else f"{n} images"
 
 
 def _differing_settings(entries) -> list:
@@ -215,14 +220,17 @@ class StackStartDialog(QDialog):
                 row.addWidget(redraw)
         if c[DONE]:
             analyse = QPushButton(f"Analyse the {c[DONE]} done" if not all_finished
-                                  else f"Analyse the {c[DONE]} images")
+                                  else ("Analyse the image" if c[DONE] == 1 else f"Analyse the {c[DONE]} images"))
             analyse.clicked.connect(lambda: self._choose("analyse"))
             row.addWidget(analyse)
             if all_finished:
                 analyse.setObjectName("primary")
                 analyse.setDefault(True)
         if not all_finished:
-            start = QPushButton(f"Start drawing ROIs ({len(todo)})")
+            # images to draw without a matching reference get one chosen (or are skipped) before any ROI is drawn
+            need_ref = sum(not e.reference for e in todo) if lib is not None else 0
+            start = QPushButton(("Select reference" if need_ref == 1 else f"Select references ({need_ref})")
+                                if need_ref else f"Start drawing ROIs ({len(todo)})")
             start.setObjectName("primary")
             start.setDefault(True)
             start.clicked.connect(lambda: self._choose("start"))
@@ -275,8 +283,13 @@ class StackStartDialog(QDialog):
             body = "Each image uses the matching reference set nearest to it in the folders."
             colour = OK_COLOUR
         else:
-            head = (f"⚠  None of the {len(entries)} images match a reference's settings." if not matched else
-                    f"⚠  {len(unmatched)} of the {len(entries)} images have no reference with matching settings.")
+            if len(entries) == 1:
+                head = "⚠  The image does not match a reference's settings."
+            elif not matched:
+                head = f"⚠  None of the {len(entries)} images match a reference's settings."
+            else:
+                head = (f"⚠  {len(unmatched)} of the {len(entries)} images "
+                        f"{'has' if len(unmatched) == 1 else 'have'} no reference with matching settings.")
             diff = _differing_settings(unmatched)
             body = ""
             if diff:
@@ -286,7 +299,9 @@ class StackStartDialog(QDialog):
                 if len(diff) > 5:
                     body += f"\n  •  and {len(diff) - 5} more"
                 body += "\n\n"
-            body += "When you reach one of these images you'll be asked to choose a reference by hand or skip it."
+            # (the images without a reference are asked about first, before any ROI: file_selection_widget)
+            body += ("Next you'll choose a reference for it by hand, or skip it." if len(unmatched) == 1 else
+                     "Next you'll choose a reference by hand for each of these images, or skip it.")
             colour = WARN_COLOUR
         note = QFrame()
         note.setObjectName("note")
@@ -544,7 +559,7 @@ class ReferenceChoiceDialog(QDialog):
         unmatched = [i for i, x in enumerate(stack.entries) if not x.reference or i == index]
         position = unmatched.index(index) + 1
         head = QLabel(f"<span style='font-size:15px'><b>{stack._key(e.path)}</b></span> &nbsp; (needs a reference: "
-                      f"{position} of {len(unmatched)})<br>{n - len(unmatched)} of the {n} images matched a reference "
+                      f"{position} of {len(unmatched)})<br>{n - len(unmatched)} of the {n_images(n)} matched a reference "
                       f"automatically.{problem}<br><br>"
                       "Pick the reference set to use for it. Closest first; settings that differ from the image are "
                       "in <span style='color:#ff9b9b'><b>red</b></span> (depth and focus may differ by 1 mm, "

@@ -38,6 +38,7 @@ from .common import (
     CollapsibleSection, SLIDER_STYLE,
     IMAGE_BG, WheelZoom, depth_lim, probe_at_bottom,
     BG, LOADING_TITLE, MUTED, SPEC_CMAP, STARTING_TEXT, TEXT, UNUSABLE, USABLE, Worker, bmode_db,
+    bmode_db_as_recorded, display_bmode_db,
     default_roi_folder, error_label, first_frame, frame_numbers, heading,
     roi_file_path,
     hint, results_box, stop_worker, style_axes, style_legend,
@@ -287,7 +288,9 @@ class RoiBandPage(QWidget):
         self._first_frame_shown = 0
         rf = first_frame(image_data.rf_data)
         self._axial, self._lateral = positions_from_image(image_data, *rf.shape)
-        self._bmode = bmode_db(rf)
+        # self._bmode: the shown frame's B-mode as recorded (TGC put back), for the vessel guide and liver capsule,
+        # tuned on it; what is drawn is the display B-mode (_display_bmode: the scanner's own image)
+        self._bmode = bmode_db_as_recorded(image_data, rf, 0)
         self._ref_fp = {}                 # reference first pass per settings (does not change with the frame)
         self._vessel_maps = {}            # DarkVesselMap per frame (last few)
         self._speckle_mm = reference_speckle_mm(image_data)   # vessel guide scale: one size for every frame
@@ -1033,7 +1036,9 @@ class RoiBandPage(QWidget):
         capture, the file paths and the name. Dropping a capture changes the image's reference; this is the undo."""
         img = self._image
         if getattr(img, "_all_phantom", None) is None:
+            tgc = getattr(img, "phantom_tgc_db", None)
             img._all_phantom = dict(frames=np.asarray(img.get_phantom_frames()), data=img.phantom_rf_data,
+                                    tgc_db=None if tgc is None else np.asarray(tgc),
                                     paths=list(getattr(img, "phantom_paths", []) or []),
                                     name=getattr(img, "phantom_name", ""))
         return img._all_phantom
@@ -1058,6 +1063,8 @@ class RoiBandPage(QWidget):
         img = self._image
         img.phantom_rf_frames = allr["frames"][keep]
         img.phantom_rf_data = img.phantom_rf_frames[0]
+        if allr.get("tgc_db") is not None:              # the gain removed from each capture follows it
+            img.phantom_tgc_db = allr["tgc_db"][keep]
         if len(allr["paths"]) == n:                     # one file per capture: the file list follows
             img.phantom_paths = [allr["paths"][k] for k in keep]
             img.phantom_path = img.phantom_paths[0]
@@ -1168,12 +1175,15 @@ class RoiBandPage(QWidget):
         """The B-mode drawn: the sample's shown frame, or a reference capture on the sample's grid (same sampling,
         so sample i is at the same depth: cropped to / padded at the bottom of the sample's rows)."""
         if not self._showing_reference():
-            return self._bmode
+            if getattr(self, "_shown_bmode_frame", None) != self._frame:
+                self._shown_bmode = display_bmode_db(self._image, self._frame)
+                self._shown_bmode_frame = self._frame
+            return self._shown_bmode
         ref = self._ref_frames()
         k = int(np.clip(self._ref_capture.value() - 1, 0, ref.shape[0] - 1))
         key = ("ref", k)
         if getattr(self, "_ref_bmode_key", None) != key:
-            b = bmode_db(ref[k])
+            b = bmode_db_as_recorded(self._image, ref[k], k, phantom=True)     # (captures as loaded)
             n_s, n_l = self._bmode.shape
             out = np.full((n_s, n_l), np.nan)
             rows, lines = min(n_s, b.shape[0]), min(n_l, b.shape[1])
@@ -2307,7 +2317,7 @@ class RoiBandPage(QWidget):
         else:                                          # the whole frame
             ra, rb, la, lb = 0, n_ax, 0, n_lat
         step = max(1, (rb - ra) // 500)
-        b = bmode_db(np.asarray(self._image.rf_data)[f])[ra:rb:step, la:lb]
+        b = display_bmode_db(self._image, f)[ra:rb:step, la:lb]
         vm = self._frame_vmask.get(f) if self._frame_vmask_key == self._vessel_db() else None
         if vm is not None:
             z = fp.block_z
@@ -2520,7 +2530,8 @@ class RoiBandPage(QWidget):
             try:                                       # worker processes: several frames at once
                 finished = precompute_frames(np.asarray(image.rf_data), items, axial, lateral, kw, ref.block_lines,
                                              thr if vessel_on else None, on_result, cancel.is_set,
-                                             speckle_mm=self._speckle_mm)
+                                             speckle_mm=self._speckle_mm,
+                                             gains_db=getattr(image, "rf_tgc_db", None))
                 return True if finished else None
             except Exception as e:                     # processes unavailable: one frame at a time here
                 import logging
@@ -2534,7 +2545,7 @@ class RoiBandPage(QWidget):
                     frame_fp[f] = calc_first_pass_from_image(image, "scan", frames=[f], block_lines=ref.block_lines,
                                                              **kw)
                 if (vessel_on and f not in frame_vmask) or (auto and f not in frame_bright):
-                    dm = DarkVesselMap(bmode_db(np.asarray(image.rf_data)[f]), axial, lateral,
+                    dm = DarkVesselMap(bmode_db_as_recorded(image, np.asarray(image.rf_data)[f], f), axial, lateral,
                                        speckle_mm=self._speckle_mm)
                     if vessel_on and f not in frame_vmask:
                         frame_vmask[f] = dm.mask(thr)
@@ -2811,7 +2822,7 @@ class RoiBandPage(QWidget):
             mesh = getattr(self, "_bmode_mesh", None)
             if mesh is not None and not self._showing_reference():     # the reference does not change with it
                 try:
-                    self._set_bmode_values(bmode_db(np.asarray(self._image.rf_data)[value])[::self._display_step()])
+                    self._set_bmode_values(display_bmode_db(self._image, value)[::self._display_step()])
                     self._canvas.draw_idle()
                 except Exception:
                     pass
@@ -2824,7 +2835,7 @@ class RoiBandPage(QWidget):
             return
         self._frame = frame
         self._update_restore_button()                 # (erased vessels are per frame)
-        self._bmode = bmode_db(np.asarray(self._image.rf_data)[frame])
+        self._bmode = bmode_db_as_recorded(self._image, np.asarray(self._image.rf_data)[frame], frame)
         self._bm, self._bm_masks = None, None
         vm = self._frame_vmask.get(frame) if self._frame_vmask_key == self._vessel_db() else None
         if vm is not None:                            # precomputed: no wait for the vessel guide
@@ -3323,7 +3334,7 @@ class RoiBandPage(QWidget):
         if c is None:
             from src.qus.seg_loading.guided_roi.liver_capsule import detect_capsule
             rf = np.asarray(self._image.rf_data)
-            bm = self._bmode if f == self._frame else bmode_db(rf[f] if rf.ndim == 3 else rf)
+            bm = self._bmode if f == self._frame else bmode_db_as_recorded(self._image, rf[f] if rf.ndim == 3 else rf, f)
             c = detect_capsule(bm, self._axial, self._lateral)
             self._capsules[f] = c
         return c
@@ -4760,7 +4771,7 @@ def reference_speckle_mm(image_data) -> Optional[float]:
         if ph.ndim == 3:
             ph = ph[0]
         axial, _ = positions_from_image(image_data, *ph.shape)
-        return speckle_size_mm(bmode_db(ph), axial)
+        return speckle_size_mm(bmode_db_as_recorded(image_data, ph, 0, phantom=True), axial)
     except Exception:
         return None
 

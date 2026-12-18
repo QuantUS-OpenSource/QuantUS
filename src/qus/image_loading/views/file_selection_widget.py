@@ -103,10 +103,11 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
                                                "A folder is searched (including subfolders) for every capture. "
                                                "Every frame of every file is averaged into the reference spectrum.")
 
-        if len(self._loading_options):
-            self._show_loading_options()
-        else:
-            self._hide_loading_options()
+        # no loading options table: every scan loader runs with its own defaults (Clarius RF: TGC as recorded,
+        # depths from the file, probe at the bottom for endocavity probes only; VEVO F2: 1540 m/s, reference frame
+        # 0, 50 dB). Scripts / the CLI still pass loader options (scan_loader_kwargs).
+        self._loading_options = []
+        self._hide_loading_options()
 
         self.hide_loading()
         self.clear_error()
@@ -227,8 +228,9 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
                         value = eval(inputted_text)
                     except NameError:
                         value = inputted_text
-                    except Exception as e:
-                        raise RuntimeError(f"Error evaluating loading option '{option}': {e}")
+                    except Exception as e:      # e.g. "0.5.1": say so on the page (raising here closed the program)
+                        self.show_error(f"Loading option '{option}': '{inputted_text}' is not a valid value ({e}).")
+                        return
                     
                     scan_loader_kwargs[option] = value
         
@@ -340,7 +342,7 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         refs = {stack.entries[i].reference_label or "; ".join(stack.entries[i].reference) for i in hand}
         done = sum(stack.entries[i].status == "done" for i in hand)
         box = QMessageBox(QMessageBox.Icon.Warning, "References chosen by hand earlier",
-                          f"{len(hand)} of the {len(stack)} images use a reference chosen by hand on an earlier pass "
+                          f"{len(hand)} of the {len(stack)} images {'uses' if len(hand) == 1 else 'use'} a reference chosen by hand on an earlier pass "
                           f"(no reference matched their settings). That choice is kept in {stack.log_path.name} and "
                           "used again unless you choose again now.", parent=self)
         box.setInformativeText(
@@ -441,8 +443,20 @@ class FileSelectionWidget(QWidget, BaseViewMixin):
         Args:
             error_message: Error message to display
         """
-        self._ui.select_image_error_msg.setText(error_message)
-        self._ui.select_image_error_msg.show()
+        import re
+        from PyQt6.QtWidgets import QSizePolicy
+        label = self._ui.select_image_error_msg
+        message = str(error_message).strip()
+        # long messages (an exception's text, a full path) wrap inside the page instead of widening it: word wrap,
+        # no width demanded by the label, and break points after path separators (a path has no spaces to wrap at)
+        label.setWordWrap(True)
+        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        label.setStyleSheet("QLabel { color: rgb(255, 80, 90); font-size: 16px; background-color: transparent; }")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        shown = message if len(message) <= 600 else message[:600] + "..."
+        label.setText(re.sub(r"([\\/_])", "\\1\u200b", shown))
+        label.setToolTip(message)                  # the whole message, without the break points
+        label.show()
         
     def clear_error(self) -> None:
         """Clear any displayed error message."""

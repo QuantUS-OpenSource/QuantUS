@@ -21,6 +21,26 @@ from src.qus.export_loading.export_loading_controller import ExportLoadingContro
 from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
 from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
 
+# The pages' "QWidget { background }" rules reach the dialogs opened over them, where they paint over the theme's
+# fill of the default button and leave its dark text on dark grey. A dialog's own style sheet beats inherited ones,
+# so every dialog without one gets this when it is shown (message boxes, input / progress dialogs, ...).
+DIALOG_DEFAULT_BUTTON_STYLE = """
+QPushButton:default { background: rgb(90, 37, 255); color: white; border: none; }
+QPushButton:default:hover { background: rgb(115, 70, 255); }
+QPushButton:default:disabled { background: rgb(70, 70, 70); color: rgb(150, 150, 150); }
+"""
+
+
+class _DialogButtonStyler(QObject):
+    """App-wide event filter: a dialog with no style sheet of its own gets DIALOG_DEFAULT_BUTTON_STYLE on show."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show:
+            from PyQt6.QtWidgets import QDialog
+            if isinstance(obj, QDialog) and not obj.styleSheet():
+                obj.setStyleSheet(DIALOG_DEFAULT_BUTTON_STYLE)
+        return False
+
 
 class ApplicationController(QObject):
     """
@@ -509,17 +529,28 @@ class ApplicationController(QObject):
         from PyQt6.QtWidgets import QMessageBox
         if self._stack is None:
             return
+        from src.qus.image_loading.image_stack.stack_bar import MESSAGE_STYLE
         c = self._stack.counts()
         stack = self._stack
+        one = c['done'] == 1
         box = QMessageBox(QMessageBox.Icon.Information, "Image stack finished",
                           f"Every image of the stack has been gone through:\n{c['done']} with an ROI, {c['skipped']} "
-                          f"skipped (of {len(stack)}).\n\nThe ROIs are saved next to their images; the list is in\n"
-                          f"{stack.log_path}", QMessageBox.StandardButton.Close, self._widget_stack)
+                          f"skipped (of {len(stack)}).\n\n"
+                          + ("The ROI is saved next to its image" if one else "The ROIs are saved next to their images")
+                          + f"; the list is in\n{stack.log_path}", QMessageBox.StandardButton.Close,
+                          self._widget_stack)
         analyse = None
         if c['done']:
-            analyse = box.addButton(f"Analyse the {c['done']} images...", QMessageBox.ButtonRole.AcceptRole)
-            box.setInformativeText("Analyse: choose the config and measurements on the first image with an ROI, "
+            analyse = box.addButton("Analyse the image..." if one else f"Analyse the {c['done']} images...",
+                                    QMessageBox.ButtonRole.AcceptRole)
+            analyse.setObjectName("primary")
+            box.setDefaultButton(analyse)
+            box.setInformativeText("Analyse: choose the config and measurements on the image with the ROI, then run "
+                                   "the analysis." if one else
+                                   "Analyse: choose the config and measurements on the first image with an ROI, "
                                    "then run them on every image with an ROI.")
+        # as the stack start dialog (readable buttons on the dark background); set after the buttons are named
+        box.setStyleSheet(MESSAGE_STYLE)
         box.exec()
         self._navigate_to_image_loading()
         if analyse is not None and box.clickedButton() is analyse:
@@ -586,7 +617,7 @@ class ApplicationController(QObject):
         csv_note = f"The results table is written in {stack.folder}, and maps go in a folder next to each image."
         answer = QMessageBox.question(
             self._widget_stack, "Batch analysis",
-            f"Analyse {len(items)} images with the config choice and measurements set here?\n\n{csv_note}")
+            f"Analyse {'the image' if len(items) == 1 else f'{len(items)} images'} with the config choice and measurements set here?\n\n{csv_note}")
         if answer != QMessageBox.StandardButton.Yes:
             return
         batch_recipe = BatchRecipe(
@@ -1219,6 +1250,15 @@ class ApplicationController(QObject):
         self._widget_stack.raise_()
         self._widget_stack.activateWindow()
         
+    def recover_after_error(self) -> None:
+        """After an unexpected error (error_guard): end a loading state the failed code left on, so the page's
+        buttons work again, and stop treating an image of a stack as being loaded."""
+        self._stack_loading = False
+        if self._stack_bar is not None:
+            self._stack_bar.set_busy(False)
+        if self._model.is_loading:
+            self._model._set_loading(False)
+
     def run(self) -> None:
         """
         Run the main application event loop.
@@ -1280,7 +1320,10 @@ def create_application():
         app = QApplication(sys.argv)
         
     qdarktheme.setup_theme()
-        
+    if not hasattr(app, "_dialog_styler"):        # readable default buttons in every dialog (see the class)
+        app._dialog_styler = _DialogButtonStyler(app)
+        app.installEventFilter(app._dialog_styler)
+
     # Set application properties for better window management
     app.setApplicationName("QuantUS")
     app.setApplicationVersion("1.0")
@@ -1288,7 +1331,11 @@ def create_application():
     
     # Create and configure application controller
     app_controller = ApplicationController(app)
-    
+
+    # an unexpected error is shown in a dialog instead of closing the program (PyQt6 aborts on one by default)
+    from src.qus.error_guard import install as install_error_guard
+    install_error_guard(app, recover=app_controller.recover_after_error)
+
     return app_controller
 
 

@@ -1,6 +1,6 @@
 """Shared look and helpers for the Window Sizes & ROI step (dark theme matching the QuantUS GUI)."""
 
-from typing import Callable
+from typing import Callable, Optional
 
 import numpy as np
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
@@ -135,6 +135,54 @@ def bmode_db(rf_2d: np.ndarray, dynamic_range_db: float = 60.0) -> np.ndarray:
     with np.errstate(divide="ignore"):
         db = 20 * np.log10(env / env.max())
     return np.clip(np.nan_to_num(db, neginf=-dynamic_range_db), -dynamic_range_db, 0)
+
+
+def tgc_db(image, frame: Optional[int] = None, phantom: bool = False) -> Optional[np.ndarray]:
+    """Gain (dB per RF sample) the loader removed from frame `frame` of rf_data (or of phantom_rf_frames), or None
+    if it removed none (loaders that keep the TGC; Clarius RF removes it so the QUS parameters are computed on
+    TGC-free RF)."""
+    arr = getattr(image, "phantom_tgc_db" if phantom else "rf_tgc_db", None)
+    if arr is None:
+        return None
+    arr = np.asarray(arr)
+    if arr.ndim == 1:
+        return arr
+    k = 0 if frame is None else int(frame)
+    return arr[k] if 0 <= k < len(arr) else None
+
+
+def rf_as_recorded(rf_2d: np.ndarray, gain_db: Optional[np.ndarray]) -> np.ndarray:
+    """One RF frame (samples, lines) with the removed gain put back (gain_db: dB per sample; None: unchanged)."""
+    if gain_db is None:
+        return rf_2d
+    g = 10 ** (np.asarray(gain_db, dtype=float) / 20)
+    out = np.array(rf_2d, dtype=float)
+    n = min(len(g), out.shape[0])
+    out[:n] *= g[:n, None]
+    return out
+
+
+def bmode_db_as_recorded(image, rf_2d: np.ndarray, frame: Optional[int] = None, phantom: bool = False,
+                         dynamic_range_db: float = 60.0) -> np.ndarray:
+    """bmode_db of an RF frame with the scanner's TGC put back: for what was tuned on RF as recorded (the vessel
+    guide, liver capsule, speckle size), so it finds the same as before the loader removed the TGC."""
+    return bmode_db(rf_as_recorded(rf_2d, tgc_db(image, frame, phantom)), dynamic_range_db)
+
+
+def display_bmode_db(image, frame: Optional[int] = None, dynamic_range_db: float = 60.0) -> np.ndarray:
+    """The B-mode to show for frame `frame` on the RF grid, in dB (-dynamic_range_db to 0, as bmode_db): the
+    loader's display B-mode when it is on the RF grid (Clarius: the scanner's own env.raw image, its grey levels
+    mapped linearly onto the range), else made from the RF with any removed TGC put back."""
+    rf = np.asarray(image.rf_data)
+    k = 0 if frame is None else int(frame)
+    bm = getattr(image, "bmode", None)
+    if getattr(image, "bmode_on_rf_grid", False) and bm is not None:
+        bm = np.asarray(bm)
+        b = bm[k] if bm.ndim == 3 else bm
+        if b.shape == rf.shape[-2:]:
+            return (np.asarray(b, dtype=float) / 255.0 - 1.0) * dynamic_range_db
+    rf2 = rf[k] if rf.ndim == 3 else rf
+    return bmode_db_as_recorded(image, rf2, frame, dynamic_range_db=dynamic_range_db)
 
 
 def first_frame(rf: np.ndarray) -> np.ndarray:

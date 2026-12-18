@@ -49,7 +49,7 @@ from src.qus.seg_loading.guided_roi.views.roi_band_page import TOGGLE_STYLE
 from src.qus.seg_loading.guided_roi.views.common import (
     CollapsibleSection,
     AXIAL, BG, LATERAL, LOADING_TITLE, MUTED, SIDEBAR_WIDTH, STARTING_TEXT, TEXT, UNUSABLE, USABLE,
-    Worker, bmode_db, error_label, format_frames, frame_numbers,
+    Worker, bmode_db, display_bmode_db, error_label, format_frames, frame_numbers,
     first_frame, heading, hint, results_box, stop_worker, style_axes, style_legend,
 )
 
@@ -123,7 +123,7 @@ class SpectralEstimationPage(QWidget):
         rf_all = np.asarray(image_data.rf_data)
         rf = rf_all[self._frames[0]] if rf_all.ndim == 3 else first_frame(rf_all)
         self._axial, self._lateral = inputs.axial, inputs.lateral
-        self._bmode = bmode_db(rf)
+        self._bmode = display_bmode_db(image_data, self._frames[0] if rf_all.ndim == 3 else None)
         self._roi = inputs.roi
         self._band = inputs.band  # (fLow, fHigh) MHz first-pass band of the ROI (saved, or computed)
         # Automatic ROI: each chosen frame has its own ROI; the grid / reference cover all of them
@@ -1185,7 +1185,7 @@ class SpectralEstimationPage(QWidget):
         f = int(r.frames[self._view])
         cache = self.__dict__.setdefault("_bmode_cache", {})
         if f not in cache:
-            cache[f] = bmode_db(rf[f])
+            cache[f] = display_bmode_db(self._image, f)
         return cache[f]
 
     def _freq_limits(self) -> tuple:

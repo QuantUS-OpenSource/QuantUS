@@ -695,13 +695,17 @@ class VisualizationPreview2DWidget(QWidget, BaseViewMixin):
         """(depth cm, lateral cm, B-mode dB) of an analysis's image, cached per image (one per frame)."""
         import numpy as np
         from engines.qus.quantus.seg_loading.correlation_length.correlation import positions_from_image
-        from src.qus.seg_loading.guided_roi.views.common import bmode_db
+        from src.qus.seg_loading.guided_roi.views.common import bmode_db_as_recorded, display_bmode_db
         image = analysis.image_data
         key = id(image)
         if key not in self._bmode_cache:
             rf = np.asarray(image.rf_data)
             axial, lateral = positions_from_image(image, *rf.shape)
-            self._bmode_cache[key] = (axial / 10, lateral / 10, bmode_db(rf, 100.0))   # cm, dB
+            # the display B-mode (Clarius: the scanner's image, on -60..0 dB: the default gray range); else made
+            # from the RF with any removed TGC put back (100 dB, so the contrast slider has room)
+            bm = (display_bmode_db(image, None, 60.0) if getattr(image, "bmode_on_rf_grid", False)
+                  else bmode_db_as_recorded(image, rf, None, dynamic_range_db=100.0))
+            self._bmode_cache[key] = (axial / 10, lateral / 10, bm)   # cm, dB
         return self._bmode_cache[key]
 
     @staticmethod

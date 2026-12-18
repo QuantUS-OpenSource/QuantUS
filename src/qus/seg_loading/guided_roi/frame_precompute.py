@@ -20,9 +20,12 @@ def _init(axial, lateral, first_pass_kw: dict, block_lines: int, vessel_thr: Opt
               speckle_mm=speckle_mm)
 
 
-def compute_frame(frame: int, rf_frame: np.ndarray, need_fp: bool, need_vessel: bool, need_bright: bool = False):
+def compute_frame(frame: int, rf_frame: np.ndarray, need_fp: bool, need_vessel: bool, need_bright: bool = False,
+                  gain_db: Optional[np.ndarray] = None):
     """(frame, FirstPass or None, vessel mask or None, bright-structure mask or None) for one RF frame
-    (samples, lines). The bright mask (Automatic ROI) does not depend on the vessel threshold."""
+    (samples, lines). The bright mask (Automatic ROI) does not depend on the vessel threshold. gain_db: the TGC the
+    loader removed from this frame (dB per sample), put back for the vessel / bright masks (tuned on RF as
+    recorded); the power check (first pass) uses the RF as given."""
     from engines.qus.quantus.seg_loading.correlation_length.first_pass import calc_first_pass
     fp = vm = bm = None
     if need_fp:
@@ -31,8 +34,9 @@ def compute_frame(frame: int, rf_frame: np.ndarray, need_fp: bool, need_vessel: 
     need_vessel = need_vessel and _G["thr"] is not None
     if need_vessel or need_bright:
         from src.qus.seg_loading.guided_roi.bmode_mask import DarkVesselMap
-        from src.qus.seg_loading.guided_roi.views.common import bmode_db
-        dm = DarkVesselMap(bmode_db(rf_frame), _G["axial"], _G["lateral"], speckle_mm=_G.get("speckle_mm"))
+        from src.qus.seg_loading.guided_roi.views.common import bmode_db, rf_as_recorded
+        dm = DarkVesselMap(bmode_db(rf_as_recorded(rf_frame, gain_db)), _G["axial"], _G["lateral"],
+                           speckle_mm=_G.get("speckle_mm"))
         vm = dm.mask(_G["thr"]) if need_vessel else None
         bm = dm.bright_mask() if need_bright else None
     return frame, fp, vm, bm
@@ -45,8 +49,9 @@ def n_workers() -> int:
 
 def precompute_frames(rf_frames, todo: Iterable[tuple], axial, lateral, first_pass_kw: dict, block_lines: int,
                       vessel_thr: Optional[float], on_result: Callable, cancelled: Callable[[], bool],
-                      speckle_mm: Optional[float] = None) -> bool:
-    """todo: (frame, need_fp, need_vessel[, need_bright]). on_result(frame, fp, vm, bm) is called as each
+                      speckle_mm: Optional[float] = None, gains_db=None) -> bool:
+    """todo: (frame, need_fp, need_vessel[, need_bright]). gains_db: (frames, samples) TGC removed from each frame
+    (image.rf_tgc_db), or None. on_result(frame, fp, vm, bm) is called as each
     frame finishes (in the calling thread). Returns False if cancelled. Raises if the worker processes
     cannot start."""
     todo = list(todo)
@@ -59,7 +64,9 @@ def precompute_frames(rf_frames, todo: Iterable[tuple], axial, lateral, first_pa
             item = next(it, None)
             if item is not None:
                 f, *needs = item
-                pending.add(ex.submit(compute_frame, f, np.asarray(rf_frames[f]), *needs))
+                needs = (list(needs) + [False] * 3)[:3]           # need_fp, need_vessel, need_bright
+                gain = None if gains_db is None else np.asarray(gains_db)[f]
+                pending.add(ex.submit(compute_frame, f, np.asarray(rf_frames[f]), *needs, gain))
 
         for _ in range(2 * n_workers()):              # a few tasks queued per worker, the rest as they finish
             submit_next()

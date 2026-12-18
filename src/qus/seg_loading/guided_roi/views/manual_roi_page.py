@@ -45,7 +45,7 @@ from src.qus.seg_loading.guided_roi.quick_spectrum import (
 from .common import (
     CollapsibleSection, SLIDER_STYLE,
     IMAGE_BG, WheelZoom, WINDOWS_USED, depth_lim, probe_at_bottom, default_roi_folder, roi_file_path,
-    BG, MUTED, SIDEBAR_WIDTH, TEXT, UNUSABLE, Worker, bmode_db, error_label, frame_numbers, heading, hint,
+    BG, MUTED, SIDEBAR_WIDTH, TEXT, UNUSABLE, Worker, bmode_db, bmode_db_as_recorded, display_bmode_db, error_label, frame_numbers, heading, hint,
     results_box, stop_worker, style_axes, style_legend,
 )
 
@@ -677,9 +677,14 @@ class ManualRoiPage(QWidget):
         return panel
 
     def _bmode(self, f: int) -> np.ndarray:
-        """B-mode (dB) of frame f on the beam-line grid, decimated for drawing (as Guided ROI); cached."""
+        """B-mode (dB) of frame f on the beam-line grid, decimated for drawing (as Guided ROI); cached. Without a
+        band-pass on the screen: the display B-mode (the scanner's own image); with one: the band-passed RF with
+        the removed TGC put back, so the filter's effect shows."""
         if f not in self._bmodes:
-            self._bmodes[f] = bmode_db(self._display_rf(f))[::self._d]
+            if self._display_bp is None:
+                self._bmodes[f] = display_bmode_db(self._image, f)[::self._d]
+            else:
+                self._bmodes[f] = bmode_db_as_recorded(self._image, self._display_rf(f), f)[::self._d]
         return self._bmodes[f]
 
     def _display_rf(self, f: int, bp: Optional[RfBandpass] = "shown") -> np.ndarray:
@@ -961,7 +966,9 @@ class ManualRoiPage(QWidget):
         def build():
             from src.qus.seg_loading.guided_roi.bmode_mask import DarkVesselMap
             rf = self._display_rf(frame, bp)               # band-passed as the B-mode shown
-            return frame, DarkVesselMap(bmode_db(rf), axial, lateral, speckle_mm=speckle), gen
+            # TGC put back: the vessel guide is tuned on RF as recorded
+            return frame, DarkVesselMap(bmode_db_as_recorded(self._image, rf, frame), axial, lateral,
+                                        speckle_mm=speckle), gen
 
         self._vessel_worker = Worker(build, self)
         self._vessel_worker.done.connect(self._on_vessels)

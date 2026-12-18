@@ -24,7 +24,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
-CACHE_VERSION = 2              # 2: window_depths (the screen starts on the final window, no rounds)
+CACHE_VERSION = 3              # 2: window_depths (the screen starts on the final window, no rounds); 3: Clarius RF with TGC removed
 CM = 0.1
 
 
@@ -231,9 +231,10 @@ def precompute_image(image_data, progress: Callable[[float, str], None] = lambda
 
     from src.qus.seg_loading.guided_roi.frame_precompute import precompute_frames
     rf_frames = rf_all if rf_all.ndim == 3 else rf_all[None]
+    gains = getattr(image_data, "rf_tgc_db", None)            # TGC removed by the loader (vessel masks put it back)
     try:
         if not precompute_frames(rf_frames, todo, axial, lateral, kw, ref.block_lines, vessel_db, on_result,
-                                 cancelled, speckle_mm=speckle):
+                                 cancelled, speckle_mm=speckle, gains_db=gains):
             return None
     except Exception as e:                                # processes unavailable: here, one frame at a time
         logging.warning(f"Stack spectra in worker processes failed ({type(e).__name__}: {e}); one at a time")
@@ -244,7 +245,8 @@ def precompute_image(image_data, progress: Callable[[float, str], None] = lambda
                 return None
             if originals[p] in frames_fp and originals[p] in vmasks:
                 continue
-            on_result(*compute_frame(p, rf_frames[p], originals[p] not in frames_fp, originals[p] not in vmasks))
+            on_result(*compute_frame(p, rf_frames[p], originals[p] not in frames_fp, originals[p] not in vmasks,
+                                     False, None if gains is None else np.asarray(gains)[p]))
     cache.seconds = time.time() - t0
     return cache
 
