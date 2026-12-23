@@ -5,7 +5,7 @@ Segmentation Loading Controller for MVC architecture
 from typing import Any, Optional
 
 from ..mvc.base_controller import BaseController
-from ..application_model import ApplicationModel
+from ..application_model import ApplicationModel, MEDSAM2_SEG_TYPE
 from .seg_loading_view_coordinator import SegLoadingViewCoordinator
 from engines.ceus.src.data_objs import UltrasoundImage, CeusSeg
 
@@ -119,6 +119,11 @@ class SegmentationLoadingController(BaseController):
                     self.view.show_voi_drawing()
                 else:
                     self.view.show_roi_drawing()
+            elif seg_type_name == MEDSAM2_SEG_TYPE:
+                if self.model.image_data.spatial_dims == 3:
+                    self.view.show_voi_drawing(medsam2=True)
+                else:
+                    self.view.show_error("MedSAM2-assisted segmentation is only available for 3D scans.")
             else:
                 # Update view with file extensions for this segmentation type
                 file_extensions = self.model.get_seg_file_extensions()

@@ -12,6 +12,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from .mvc.base_model import BaseModel
 from engines.ceus.src.image_loading.options import get_scan_loaders
 from engines.ceus.src.seg_loading.options import get_seg_loaders
+from engines.ceus.src.seg_preprocessing.medsam2_box_seg import available_checkpoints as get_medsam2_checkpoints
 from engines.ceus.src.time_series_analysis.options import get_analysis_types
 from engines.ceus.src.entrypoints import scan_loading_step, seg_loading_step,seg_preprocessing_step
 from engines.ceus.src.data_objs.image import UltrasoundImage
@@ -19,6 +20,7 @@ from engines.ceus.src.data_objs.seg import CeusSeg
 from engines.ceus.src.time_series_analysis.curves.framework import CurvesAnalysis
 from engines.ceus.src.seg_preprocessing.motion_compensation_3d import compute_sector_mask
 
+MEDSAM2_SEG_TYPE = "MedSAM2-assisted (boxes)"
 
 class ScanLoadingWorker(QThread):
     """Worker thread for time-consuming scan loading operations."""
@@ -597,6 +599,8 @@ class ApplicationModel(BaseModel):
         
         names = [s.replace("_", " ").capitalize() for s in self._seg_loaders.keys()]
         names.append("Manual Segmentation")
+        if get_medsam2_checkpoints():   # torch, sam2 and a fold checkpoint are all present
+            names.append(MEDSAM2_SEG_TYPE)
         return names
     
     @property
@@ -620,7 +624,7 @@ class ApplicationModel(BaseModel):
             bool: True if successfully set, False otherwise
         """
         try:
-            if seg_type_display_name == "Manual Segmentation":
+            if seg_type_display_name in ("Manual Segmentation", MEDSAM2_SEG_TYPE):
                 self._selected_seg_type = "pkl_roi"
                 return True
 

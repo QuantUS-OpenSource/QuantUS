@@ -17,7 +17,7 @@ from scipy.spatial import ConvexHull
 from scipy.ndimage import shift as ndimage_shift
 from skimage.restoration import denoise_nl_means, estimate_sigma
 from PyQt6.QtWidgets import (QWidget, QLabel, QHBoxLayout, QSizePolicy, QFileDialog, QSlider,
-                              QVBoxLayout, QFrame, QCheckBox, QDoubleSpinBox, QSpinBox)
+                              QVBoxLayout, QFrame, QCheckBox, QDoubleSpinBox, QSpinBox, QComboBox)
 from PyQt6.QtCore import QEvent, pyqtSignal, Qt, QThread
 from PyQt6.QtWidgets import QPushButton
 
@@ -141,6 +141,24 @@ class ExportVideoWorker(QThread):
             self.error_msg.emit(str(e))
 
 
+class MedSAM2BoxWorker(QThread):
+    """Load the chosen MedSAM2 checkpoint (cached) and segment one B-mode frame from the drawn boxes."""
+    finished = pyqtSignal(object)
+    error_msg = pyqtSignal(str)
+
+    def __init__(self, checkpoint: str, volume: np.ndarray, kwargs: dict):
+        super().__init__()
+        self.checkpoint, self.volume, self.kwargs = checkpoint, volume, kwargs
+
+    def run(self):
+        try:
+            from engines.ceus.src.seg_preprocessing import medsam2_box_seg
+            predictor = medsam2_box_seg.load_predictor(self.checkpoint)
+            self.finished.emit(medsam2_box_seg.segment_from_boxes(predictor, self.volume, **self.kwargs))
+        except Exception as e:
+            self.error_msg.emit(f"MedSAM2 segmentation failed: {e}")
+
+
 def _build_margin_spinboxes(style: str, width: int, default=(5, 5, 5)):
     """Three per-axis search-margin spinboxes, in voxels.
 
@@ -182,7 +200,8 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
     close_requested = pyqtSignal()
     apply_preprocs_preview = pyqtSignal(list)  # List of dicts with 'name' and 'kwargs' keys
 
-    def __init__(self, image_data: UltrasoundImage, bmode_image_data: Optional[UltrasoundImage] = None, parent: Optional[QWidget] = None):
+    def __init__(self, image_data: UltrasoundImage, bmode_image_data: Optional[UltrasoundImage] = None,
+                 parent: Optional[QWidget] = None, medsam2: bool = False):
         QWidget.__init__(self, parent)
         self.__init_base_view__(parent)
         self._ui = Ui_voi_drawer()
@@ -279,6 +298,14 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
         self._mc_shifted_mask_cache: dict = {}
         self._mc_review_widgets = []
 
+        # MedSAM2-assisted mode: boxes drawn on the planes prompt MedSAM2 instead of ROI tracing
+        self._medsam2_mode = medsam2
+        self._boxes: dict = {}          # plane_ix -> {'fixed_dim', 'fixed', 'ranges': {dim: (lo, hi) inclusive}}
+        self._box_drag = None           # (plane_ix, x0, y0, x1, y1) while dragging
+        self._box_mode_on = False
+        self._medsam2_info: Optional[dict] = None   # how the VOI was made, saved in the header
+        self._medsam2_worker: Optional[MedSAM2BoxWorker] = None
+
         # UI & visualization setup sequence
         self._setup_ui()
         self._setup_matplotlib_canvases()
@@ -321,10 +348,14 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
             # Use partial-like lambdas capturing plane_ix
             canvas.mpl_connect('motion_notify_event', lambda e, p=plane_ix: self._on_canvas_motion(e, p))
             canvas.mpl_connect('button_press_event', lambda e, p=plane_ix: self._on_canvas_click(e, p))
+            canvas.mpl_connect('button_release_event', lambda e, p=plane_ix: self._on_canvas_release(e, p))
 
     def _on_canvas_click(self, event, plane_ix: int):  # type: ignore
         """Handle mouse button press to (re)activate crosshair updates."""
         if event.inaxes is None:
+            return
+        if self._box_mode_on:
+            self._box_drag = (plane_ix, event.xdata, event.ydata, event.xdata, event.ydata)
             return
         if not self._drawing_mode_on:
             # Toggle active state even when clicking inside the image frame
@@ -355,6 +386,11 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
         event.ydata to the second. We clamp to valid ranges and call set_crosshair
         only if the index meaningfully changed.
         """
+        if self._box_drag is not None:
+            if self._box_drag[0] == plane_ix and event.inaxes is not None and event.xdata is not None:
+                self._box_drag = self._box_drag[:3] + (event.xdata, event.ydata)
+                self._render_boxes()
+            return
         if not self._crosshair_active:
             return
         if event.inaxes is None or event.xdata is None or event.ydata is None:
@@ -448,6 +484,8 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
         # Setup MC controls (must come before _hide_widget_lists so they join the group)
         self._setup_mc_controls()
         self._setup_mc_review_panel()
+        if self._medsam2_mode:
+            self._setup_medsam2_controls()
 
         self._ui.interp_loading_label.hide(); self._ui.saving_voi_label.hide()
         self._ui.navigating_label.hide(); self._ui.undo_last_roi_button.hide()
@@ -542,6 +580,187 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
 
         # Add to decision widgets so it shows/hides with restart+save
         self._voi_decision_widgets.append(mc_frame)
+
+    # -------------------------------------------------------------------------
+    # MedSAM2-assisted VOI: boxes on the planes -> MedSAM2 on the current frame
+    # -------------------------------------------------------------------------
+
+    def _setup_medsam2_controls(self) -> None:
+        """Box panel; takes the place of the manual ROI-tracing controls."""
+        from engines.ceus.src.seg_preprocessing.medsam2_box_seg import available_checkpoints
+        text_style = "color: #aaa; font-size: 13px; border: none;"
+        button_style = ("QPushButton { color: white; font-size: 13px; background: rgb(70, 70, 70); "
+                        "border-radius: 10px; padding: 5px 10px; }"
+                        "QPushButton:checked { background: rgb(0, 150, 60); }"
+                        "QPushButton:disabled { background: rgb(80, 80, 80); color: #888; }")
+        frame = QFrame()
+        frame.setStyleSheet("QFrame { background-color: rgba(0,0,0,0); "
+                            "border: 1px solid rgba(255,255,255,50); border-radius: 8px; }")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(4)
+
+        title = QLabel("MedSAM2-assisted VOI")
+        title.setStyleSheet("color: white; font-size: 14px; font-weight: bold; border: none;")
+        layout.addWidget(title)
+        hint = QLabel("Draw a tight box around the lesion on the sagittal and coronal views "
+                      "(axial is optional and limits the sideways extent). Move to a slice through "
+                      "the lesion, turn on Draw boxes (B), then drag. The current frame is segmented.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(text_style)
+        layout.addWidget(hint)
+
+        ckpt_row = QHBoxLayout()
+        ckpt_label = QLabel("Checkpoint:")
+        ckpt_label.setStyleSheet(text_style)
+        self._ckpt_combo = QComboBox()
+        for name, path in available_checkpoints().items():
+            self._ckpt_combo.addItem(name, path)
+        self._ckpt_combo.setToolTip("Cross-validation fold model. Fold k never saw its own held-out patients.")
+        self._ckpt_combo.setStyleSheet("QComboBox { background: #333; color: white; font-size: 13px; border: none; }")
+        ckpt_row.addWidget(ckpt_label)
+        ckpt_row.addStretch()
+        ckpt_row.addWidget(self._ckpt_combo)
+        layout.addLayout(ckpt_row)
+
+        self._box_status_label = QLabel()
+        self._box_status_label.setWordWrap(True)
+        self._box_status_label.setStyleSheet(text_style)
+        layout.addWidget(self._box_status_label)
+
+        buttons = QHBoxLayout()
+        self._box_mode_button = QPushButton("Draw boxes")
+        self._box_mode_button.setCheckable(True)
+        self._box_mode_button.toggled.connect(self._on_box_mode_toggled)
+        clear_button = QPushButton("Clear boxes")
+        clear_button.clicked.connect(self._on_clear_boxes)
+        for b in (self._box_mode_button, clear_button):
+            b.setStyleSheet(button_style)
+            buttons.addWidget(b)
+        layout.addLayout(buttons)
+
+        self._segment_button = QPushButton("Segment with MedSAM2")
+        self._segment_button.setStyleSheet(
+            "QPushButton { color: white; font-size: 14px; font-weight: bold; "
+            "background: rgb(0, 120, 180); border-radius: 12px; padding: 6px 10px; }"
+            "QPushButton:disabled { background: rgb(80, 80, 80); color: #888; }")
+        if self._bmode_image_data is None:
+            self._segment_button.setToolTip("B-mode data required: MedSAM2 was trained on B-mode")
+        self._segment_button.clicked.connect(self._on_medsam2_segment)
+        layout.addWidget(self._segment_button)
+
+        self._ui.verticalLayout_5.insertWidget(3, frame)
+        # The manual tracing controls are not used here; every existing show/hide of
+        # "drawing widgets" (restart, loading) now applies to this panel instead.
+        self._hide_widget_lists([self._drawing_widgets])
+        self._drawing_widgets = [frame]
+        self._update_box_status()
+
+    def _on_box_mode_toggled(self, checked: bool) -> None:
+        self._box_mode_on = checked
+        self._box_mode_button.setText("Drawing boxes (B)" if checked else "Draw boxes")
+        if checked:   # freeze the slices while drawing
+            self._crosshair_active = False
+            self._ui.navigating_label.hide()
+            self._ui.observing_label.show()
+
+    def _box_from_drag(self, plane_ix: int, x0: float, y0: float, x1: float, y1: float) -> dict:
+        """Box on the plane's slice at the current crosshair; ranges are inclusive voxel indices."""
+        dim_a, dim_b = self._ax_sag_cor_index_maps[plane_ix]
+        lens = [self._x_len, self._y_len, self._z_len]
+
+        def rng(a, b, n):
+            lo, hi = sorted((a, b))
+            return max(0, int(np.floor(lo + 0.5))), min(n - 1, int(np.floor(hi + 0.5)))
+
+        fixed_dim = 3 - dim_a - dim_b
+        return {'fixed_dim': fixed_dim, 'fixed': self._crosshair_xyzt[fixed_dim],
+                'ranges': {dim_a: rng(x0, x1, lens[dim_a]), dim_b: rng(y0, y1, lens[dim_b])}}
+
+    def _on_canvas_release(self, event, plane_ix: int):  # type: ignore
+        if self._box_drag is None:
+            return
+        drawn_on, box = self._box_drag[0], self._box_from_drag(*self._box_drag)
+        self._box_drag = None
+        if all(hi - lo >= 2 for lo, hi in box['ranges'].values()):   # a click is not a box
+            self._boxes[drawn_on] = box
+        self._render_boxes()
+        self._update_box_status()
+
+    def _render_boxes(self) -> None:
+        """Draw the boxes (green) into the overlay, each on the slice it was drawn on."""
+        self._roi_masks_overlap.fill(0)
+        boxes = list(self._boxes.values())
+        if self._box_drag is not None:
+            boxes.append(self._box_from_drag(*self._box_drag))
+        c = np.array([0, 255, 0, 230], dtype=np.uint8)
+        for box in boxes:
+            (da, (a0, a1)), (db, (b0, b1)) = box['ranges'].items()
+            for ia, ib in ((slice(a0, a1 + 1), b0), (slice(a0, a1 + 1), b1),
+                           (a0, slice(b0, b1 + 1)), (a1, slice(b0, b1 + 1))):
+                ix = [0, 0, 0]
+                ix[box['fixed_dim']], ix[da], ix[db] = box['fixed'], ia, ib
+                self._roi_masks_overlap[tuple(ix)] = c
+
+    def _update_box_status(self) -> None:
+        parts = []
+        for plane_ix, name in ((1, "Sagittal"), (2, "Coronal"), (0, "Axial")):
+            box = self._boxes.get(plane_ix)
+            parts.append(f"{name}: " + (f"slice {box['fixed'] + 1}" if box else ("none" if plane_ix else "optional")))
+        self._box_status_label.setText("Boxes  " + "  |  ".join(parts))
+        self._segment_button.setEnabled(1 in self._boxes and 2 in self._boxes
+                                        and self._bmode_image_data is not None and self._ckpt_combo.count() > 0)
+
+    def _on_clear_boxes(self) -> None:
+        self._boxes.clear()
+        self._render_boxes()
+        self._update_box_status()
+
+    def _on_medsam2_segment(self) -> None:
+        if self._medsam2_worker is not None and self._medsam2_worker.isRunning():
+            return
+        self._box_mode_button.setChecked(False)
+        t = min(self._crosshair_xyzt[3], self._bmode_pix_data.shape[3] - 1)
+        sag, cor, axial = self._boxes[1], self._boxes[2], self._boxes.get(0)
+
+        def half_open(box, dim):
+            lo, hi = box['ranges'][dim]
+            return int(lo), int(hi) + 1
+
+        kwargs = dict(
+            sag_x=int(sag['fixed']), sag_yz=half_open(sag, 1) + half_open(sag, 2),
+            cor_y=int(cor['fixed']), cor_xz=half_open(cor, 0) + half_open(cor, 2),
+            axial_xy=None if axial is None else half_open(axial, 0) + half_open(axial, 1),
+            spacing_xyz=tuple(float(s) for s in self._bmode_image_data.pixdim[:3]),
+            padding=2, smooth_sigma_mm=1.0,
+        )
+        self._medsam2_t = t
+        self._medsam2_info = {'method': 'medsam2_boxes', 'checkpoint': self._ckpt_combo.currentText(),
+                              'reference_frame': int(t),
+                              **{k: (list(v) if isinstance(v, tuple) else v) for k, v in kwargs.items()}}
+
+        self._ui.interp_loading_label.setText("MedSAM2 segmenting... (the first run loads the model)")
+        self._set_interp_loading(True)
+        self._medsam2_worker = MedSAM2BoxWorker(self._ckpt_combo.currentData(),
+                                                np.asarray(self._bmode_pix_data[:, :, :, t]), kwargs)
+        self._medsam2_worker.finished.connect(self._on_medsam2_finished)
+        self._medsam2_worker.error_msg.connect(self._on_medsam2_error)
+        self._medsam2_worker.start()
+
+    def _on_medsam2_finished(self, mask: np.ndarray) -> None:
+        if not mask.any():
+            self._on_medsam2_error("MedSAM2 found no lesion inside the boxes. Please redraw them.")
+            return
+        self.set_crosshair(t=self._medsam2_t)   # the reference frame is the one that was segmented
+        self._on_interpolation_finished(mask.astype(bool))
+
+    def _on_medsam2_error(self, msg: str) -> None:
+        self._medsam2_info = None
+        self._ui.interp_loading_label.hide()
+        self._ui.back_button.setEnabled(True)
+        self._show_widget_lists([self._drawing_widgets])
+        self._render_boxes()
+        self.show_error(msg)
 
     def _setup_mc_review_panel(self) -> None:
         """Create MC review controls shown after MC completes (replaces decision area)."""
@@ -1494,6 +1713,9 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
         self._hide_widget_lists([self._voi_decision_widgets])
         self._show_widget_lists([self._drawing_widgets])
         self._ui.undo_last_roi_button.hide()
+        if self._medsam2_mode:
+            self._medsam2_info = None
+            self._render_boxes()   # boxes are kept, so one plane can be redrawn
         self._refresh_frames()
 
     def _on_save_voi_clicked(self):
@@ -1687,6 +1909,14 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
 
     def keyPressEvent(self, event):  # type: ignore
         """Handle key presses for quick actions (e.g., 'd' to toggle draw ROI)."""
+        if self._medsam2_mode:
+            if event.key() == Qt.Key.Key_B:
+                self._box_mode_button.toggle()
+            elif event.key() == Qt.Key.Key_H:
+                self._on_toggle_crosshair_visibility()
+            else:
+                super().keyPressEvent(event)
+            return
         if event.key() == Qt.Key.Key_D:
             self._on_draw_roi_clicked()
             self._ui.draw_roi_button.setChecked(self._drawing_mode_on)
@@ -1978,9 +2208,10 @@ class DrawVOIWidget(QWidget, BaseViewMixin):
                 'reference_bbox': _bbox_to_list(mc.reference_bbox),
                 'tracked_bboxes': [_bbox_to_list(b) for b in mc.tracked_bboxes],
             }
-            ext = nib.nifti1.Nifti1Extension(
-                'comment', json.dumps({'motion_compensation': mc_dict}).encode()
-            )
+            header = {'motion_compensation': mc_dict}
+            if self._medsam2_info is not None:
+                header['segmentation'] = self._medsam2_info
+            ext = nib.nifti1.Nifti1Extension('comment', json.dumps(header).encode())
             niiarray.header.extensions.append(ext)
 
         nib.save(niiarray, path)

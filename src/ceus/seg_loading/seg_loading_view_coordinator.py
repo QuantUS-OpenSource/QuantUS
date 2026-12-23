@@ -177,9 +177,10 @@ class SegLoadingViewCoordinator(QStackedWidget):
         self.addWidget(self._seg_file_widget)
         self.setCurrentWidget(self._seg_file_widget)
 
-    def show_voi_drawing(self, initial_frame: int = 0) -> None:
-        """Show the VOI drawing widget."""
-        self._voi_drawing_widget = DrawVOIWidget(self._image_data, bmode_image_data=self._bmode_image_data)
+    def show_voi_drawing(self, initial_frame: int = 0, medsam2: bool = False) -> None:
+        """Show the VOI drawing widget (medsam2=True: draw boxes, MedSAM2 segments the VOI)."""
+        self._voi_drawing_widget = DrawVOIWidget(self._image_data, bmode_image_data=self._bmode_image_data,
+                                                 medsam2=medsam2)
 
         # Connect signals to handle user actions
         self._voi_drawing_widget.back_requested.connect(self.reset_to_seg_type_selection)
