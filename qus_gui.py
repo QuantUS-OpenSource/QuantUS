@@ -1,28 +1,67 @@
-"""
-Main entry point for QuantUS GUI using MVC architecture
+"""Main entry point for the QuantUS QUS GUI (dev mode and PyInstaller frozen builds)."""
+import multiprocessing
+import os
+import sys
+from pathlib import Path
 
-This replaces the original main.py with a clean MVC-based implementation
-that provides better separation of concerns and maintainability.
-"""
+# The backend lives in the engines/qus submodule and is imported as `quantus`.
+# In dev mode, put it on sys.path; in a frozen build it is bundled as `quantus`.
+_ROOT = Path(__file__).resolve().parent
+_BACKEND = _ROOT / "engines" / "qus"
+if not getattr(sys, "frozen", False) and str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
-from src.qus.application_controller import create_application
+
+def _user_data_dir() -> Path:
+    """User-writable folder for plugins and outputs (the app bundle is read-only)."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "QuantUS"
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "QuantUS"
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "quantus"
 
 
-def main():
-    """Main entry point for the QuantUS GUI application."""
+def _configure_frozen_env() -> None:
+    """One-time setup when running as a PyInstaller bundle."""
+    if not (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")):
+        return
+
+    # External plugins: the backend's default (<repo>/.quantus/plugins) would be inside the bundle.
+    plugins = _user_data_dir() / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("QUANTUS_PLUGIN_DIR", str(plugins))
+
+    qt_plugin_path = os.path.join(sys._MEIPASS, "PyQt6", "Qt6", "plugins")
+    if os.path.isdir(qt_plugin_path):
+        os.environ.setdefault("QT_PLUGIN_PATH", qt_plugin_path)
+
+    if sys.platform == "darwin":
+        # Finder-launched apps don't get Homebrew on PATH; the Clarius loader needs `lzop`.
+        extra = ["/opt/homebrew/bin", "/usr/local/bin"]
+        os.environ["PATH"] = os.pathsep.join(extra + [os.environ.get("PATH", "")])
+
+
+def main() -> int:
+    _configure_frozen_env()
     try:
-        # Create the application
+        from src.qus.application_controller import create_application
         app_controller = create_application()
-        
-        # Run the application
         app_controller.run()
-        
     except Exception as e:
-        print(f"Error starting QuantUS application: {e}")
+        if getattr(sys, "frozen", False):
+            try:
+                from PyQt6.QtWidgets import QApplication, QMessageBox
+                _app = QApplication.instance() or QApplication(sys.argv)
+                QMessageBox.critical(None, "QuantUS Error", str(e))
+            except Exception:
+                pass
+        else:
+            print(f"Error starting QuantUS: {e}")
+            raise
         return 1
-        
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    multiprocessing.freeze_support()   # must run first: stops spawned workers relaunching the GUI
+    sys.exit(main())
