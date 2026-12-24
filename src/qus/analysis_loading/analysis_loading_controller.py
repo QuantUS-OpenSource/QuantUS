@@ -10,8 +10,8 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from src.qus.mvc.base_controller import BaseController
 from src.qus.analysis_loading.analysis_loading_view_coordinator import AnalysisLoadingViewCoordinator
-from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
-from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
+from quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
+from quantus.analysis.paramap.framework import ParamapAnalysis
 
 
 class AnalysisLoadingController(BaseController):

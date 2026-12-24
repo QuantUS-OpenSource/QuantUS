@@ -18,7 +18,7 @@ from .views.voi_drawing_widget import VoiDrawingWidget
 from .views.roi_preview_widget import RoiPreviewWidget
 from .views.voi_preview_widget import VoiPreviewWidget
 from .views.frame_selection_widget import FrameSelectionWidget
-from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg
+from quantus.data_objs import UltrasoundRfImage, BmodeSeg
 
 
 class SegLoadingViewCoordinator(QStackedWidget):

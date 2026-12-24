@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QWidget, QMessageBox, QListWidgetItem
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.analysis_loading.ui.analysis_function_selection_ui import Ui_analysisFunctionSelection
-from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
+from quantus.data_objs import UltrasoundRfImage, BmodeSeg, RfAnalysisConfig
 
 
 class AnalysisFunctionSelectionWidget(QWidget, BaseViewMixin):

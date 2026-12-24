@@ -15,7 +15,7 @@ from PyQt6.QtCore import pyqtSignal, Qt, QEvent
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.seg_loading.ui.voi_preview_ui import Ui_confirm_voi
-from engines.qus.quantus.data_objs import UltrasoundRfImage, BmodeSeg
+from quantus.data_objs import UltrasoundRfImage, BmodeSeg
 
 
 class VoiPreviewWidget(QWidget, BaseViewMixin):
