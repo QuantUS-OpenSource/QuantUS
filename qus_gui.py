@@ -4,6 +4,28 @@ import os
 import sys
 from pathlib import Path
 
+def _ensure_std_streams():
+    """Windowed builds have sys.stdout/sys.stderr = None; send output to a log file."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            log_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "QuantUS"
+        elif sys.platform == "darwin":
+            log_dir = Path.home() / "Library" / "Application Support" / "QuantUS"
+        else:
+            log_dir = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "quantus"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = open(log_dir / "quantus.log", "a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+_ensure_std_streams()
+
 # The backend lives in the engines/qus submodule and is imported as `quantus`.
 # In dev mode, put it on sys.path; in a frozen build it is bundled as `quantus`.
 _ROOT = Path(__file__).resolve().parent
