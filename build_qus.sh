@@ -19,12 +19,13 @@ rm -rf "$VENV" dist build
 "$PYTHON" -m venv "$VENV"
 source "$VENV/bin/activate"   # also puts pyuic6 on PATH for saveQt.sh
 
-python -m pip install --upgrade pip setuptools wheel
+python -m pip install --upgrade pip "setuptools<81" wheel
 python -m pip install -r requirements.txt     # pinned versions
 python -m pip install pyinstaller==6.10.0
 
 echo "==> Backend dependencies (backend runs from engines/qus source; no wheel)"
 python -m pip install -r engines/qus/requirements.txt
+python -m pip install "setuptools<81"
 python -m pip check || echo "WARNING: dependency conflicts between frontend and backend requirements"
 export PYTHONPATH="$PWD/engines/qus"
 python -c "import quantus; assert 'engines/qus' in quantus.__file__, quantus.__file__; print('quantus OK:', quantus.__file__)"

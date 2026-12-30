@@ -68,14 +68,14 @@ The QUS GUI can be packaged as a standalone application that runs without Python
 
 ```shell
 ./build_qus.sh          # creates dist/QuantUS.app
-./build_qus.sh --dmg    # also creates a .dmg installer in installer_output/
+./build_qus.sh --dmg    # also creates installer_output/QuantUS-0.1.0-mac.dmg
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-.\build_qus.ps1         # creates dist\QuantUS\QuantUS.exe
+.\build_qus.ps1 -PythonPath (py -3.11 -c "import sys; print(sys.executable)")   # creates dist\QuantUS\QuantUS.exe
 ```
 
 The scripts install all dependencies, compile the Qt `.ui` files, and run PyInstaller. A build can take anywhere from 15 minutes to over an hour. 
@@ -92,5 +92,18 @@ The scripts install all dependencies, compile the Qt `.ui` files, and run PyInst
 - macOS: `~/Library/Application Support/QuantUS/plugins/`
 - Windows: `%LOCALAPPDATA%\QuantUS\plugins\`
 
-This folder is created on first launch. Plugins must follow the conventions described in the backend repository. You can choose a different folder by setting the `QUANTUS_PLUGIN_DIR` environment variable.
+This folder is created on first launch, with a subfolder for each plugin type and a `README.txt`:
+
+```
+plugins/
+├─ image_loading/<name>/main.py                      scan loaders (must define EntryClass)
+├─ seg_loading/<file>.py                             segmentation loaders
+├─ analysis_config/<file>.py                         analysis config loaders
+├─ analysis/<type>/analysis_methods/<file>.py        analysis methods (types: paramap, bmode)
+├─ analysis/<type>/analysis_aggregators/<file>.py
+├─ visualizations/<type>/visualization_funcs/<file>.py
+└─ data_export/<type>/export_funcs/<file>.py
+```
+
+External plugins must import QuantUS code with absolute imports (e.g. `from quantus.data_objs.image import UltrasoundRfImage`); relative imports such as `from ....data_objs` only work for built-in plugins. Plugins can only use Python libraries bundled with the app. Restart QuantUS after adding a plugin. You can choose a different folder by setting the `QUANTUS_PLUGIN_DIR` environment variable.
 

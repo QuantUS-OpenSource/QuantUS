@@ -42,6 +42,44 @@ def _user_data_dir() -> Path:
         return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "QuantUS"
     return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "quantus"
 
+_PLUGIN_DIRS = [
+    "image_loading",
+    "seg_loading",
+    "analysis_config",
+    "analysis/paramap/analysis_methods",
+    "analysis/paramap/analysis_aggregators",
+    "analysis/bmode/analysis_methods",
+    "analysis/bmode/analysis_aggregators",
+    "visualizations/paramap/visualization_funcs",
+    "data_export/csv/export_funcs",
+]
+
+_PLUGIN_README = """QuantUS external plugins. Restart QuantUS after adding or changing a plugin.
+
+image_loading/<name>/main.py            scan loader (must define EntryClass)
+seg_loading/<file>.py                   segmentation loader
+analysis_config/<file>.py               analysis config loader
+analysis/<type>/analysis_methods/       analysis methods
+analysis/<type>/analysis_aggregators/   aggregate methods
+visualizations/<type>/visualization_funcs/
+data_export/<type>/export_funcs/
+
+Import QuantUS code with absolute imports, e.g.
+    from quantus.data_objs.image import UltrasoundRfImage
+Relative imports like 'from ....data_objs' only work for built-in plugins.
+Plugins can only use Python libraries that are bundled with QuantUS.
+"""
+
+
+def _create_plugin_folders(plugins: Path) -> None:
+    """
+    Create the external plugin folder tree so users know where plugins go.
+    """
+    for sub in _PLUGIN_DIRS:
+        (plugins / sub).mkdir(parents=True, exist_ok=True)
+    readme = plugins / "README.txt"
+    if not readme.exists():
+        readme.write_text(_PLUGIN_README, encoding="utf-8")
 
 def _configure_frozen_env() -> None:
     """One-time setup when running as a PyInstaller bundle."""
@@ -50,7 +88,7 @@ def _configure_frozen_env() -> None:
 
     # External plugins: the backend's default (<repo>/.quantus/plugins) would be inside the bundle.
     plugins = _user_data_dir() / "plugins"
-    plugins.mkdir(parents=True, exist_ok=True)
+    _create_plugin_folders(plugins)
     os.environ.setdefault("QUANTUS_PLUGIN_DIR", str(plugins))
 
     qt_plugin_path = os.path.join(sys._MEIPASS, "PyQt6", "Qt6", "plugins")
