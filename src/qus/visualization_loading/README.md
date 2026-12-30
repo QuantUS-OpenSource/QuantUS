@@ -45,7 +45,7 @@ The module automatically recommends visualization functions based on the analysi
 
 ```python
 from src.qus.visualization_loading import VisualizationLoadingController
-from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
+from quantus.analysis.paramap.framework import ParamapAnalysis
 
 # Create controller with model and analysis data
 controller = VisualizationLoadingController(model, analysis_data)

@@ -9,3 +9,10 @@ fixed_wheels/
 *.so
 /**/*_ui.py
 Visualization_Results/
+.build_venv/
+dist_test/
+build_test/
+installer_output/
+dmg_staging/
+*.dmg
+*.zip

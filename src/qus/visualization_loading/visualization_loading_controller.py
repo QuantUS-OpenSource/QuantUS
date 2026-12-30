@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from engines.qus.quantus.analysis.paramap.framework import ParamapAnalysis
-from engines.qus.quantus.data_objs.visualizations import ParamapDrawingBase
+from quantus.analysis.paramap.framework import ParamapAnalysis
+from quantus.data_objs.visualizations import ParamapDrawingBase
 from .visualization_loading_view_coordinator import VisualizationLoadingViewCoordinator
 
 

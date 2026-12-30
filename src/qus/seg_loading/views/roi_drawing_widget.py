@@ -18,8 +18,8 @@ from PyQt6.QtWidgets import QWidget, QHBoxLayout, QFileDialog, QSlider, QLabel, 
 
 from src.qus.mvc.base_view import BaseViewMixin
 from src.qus.seg_loading.ui.roi_drawing_ui import Ui_constructRoi
-from engines.qus.quantus.data_objs import UltrasoundRfImage
-from engines.qus.quantus.image_loading.utc_loaders.transforms import scanConvert
+from quantus.data_objs import UltrasoundRfImage
+from quantus.image_loading.utc_loaders.transforms import scanConvert
 
 
 class RoiDrawingWidget(QWidget, BaseViewMixin):
